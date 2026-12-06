@@ -9,10 +9,15 @@
  *                                                 writes Master Database, sends LINE
  *
  * Needs: WebMenuData.gs (menus), WebQr.gs (QR), Index.html.
- * Soft dependencies (used only if present): SHEET_ID + loadUsage_() (SlotBlocking.gs),
- * updateAvailableSlots(), updateSlotsRatch().
+ * Both branches write to ONE spreadsheet ("Mana Group Booking System", Script property RT_SHEET_ID):
+ *   Mana Ratchayothin -> tab 'Master Database'
+ *   Mana Garden       -> tab 'Garden Master Database' (same 21 columns as Ratchayothin)
+ * Optional GARDEN_WEB_SHEET_ID puts the Garden tab in another spreadsheet instead.
+ * webMigrateGardenUpcoming() copies upcoming Garden bookings from the old Garden sheet
+ * (SHEET_ID in SlotBlocking.gs or Script property GARDEN_SHEET_ID) into the new tab - run once.
+ * Soft dependencies (used only if present): updateSlotsRatch().
  * Script properties: LINE_CHANNEL_ACCESS_TOKEN / CHANNEL_ACCESS_TOKEN, TARGET_GROUP_ID,
- * TARGET_USER_ID, RT_SHEET_ID, RT_TARGET_GROUP_ID (optional GARDEN_SHEET_ID if SHEET_ID is missing).
+ * TARGET_USER_ID, RT_SHEET_ID, RT_TARGET_GROUP_ID.
  * Every top-level name starts with web / WEB_ to avoid clashing with the other files.
  */
 
@@ -38,8 +43,9 @@ var WEB_BRANCHES = {
     slots: ['17:00 - 19:00', '19:00 - 21:00', '21:00 - 23:00'],
     maxGuests: 50,
     slotGuestCap: 0,
-    statusIdx: 14,
-    cols: 18,
+    tab: 'Garden Master Database',
+    statusIdx: 15,
+    cols: 21,
     zones: [
       { key: 'PITI', label: '\u0e1a\u0e49\u0e32\u0e19\u0e1b\u0e34\u0e15\u0e34 Baan Piti', cap: 50, unit: 'seats', note: '\u0e1a\u0e49\u0e32\u0e19\u0e2b\u0e25\u0e31\u0e07\u0e43\u0e2b\u0e0d\u0e48 \u0e08\u0e38\u0e1b\u0e23\u0e30\u0e21\u0e32\u0e13 50 \u0e17\u0e48\u0e32\u0e19 / Large house, about 50 guests' },
       { key: 'MANA', label: 'Mana Garden Cafe', cap: 15, unit: 'tables', note: '\u0e04\u0e32\u0e40\u0e1f\u0e48 15 \u0e42\u0e15\u0e4a\u0e30 \u0e15\u0e48\u0e2d\u0e42\u0e15\u0e4a\u0e30\u0e23\u0e27\u0e21\u0e01\u0e31\u0e19\u0e44\u0e14\u0e49 / Cafe, 15 tables (joinable)' },
@@ -53,6 +59,7 @@ var WEB_BRANCHES = {
     slots: ['11:00 - 13:00', '13:00 - 15:00', '15:00 - 17:00', '17:00 - 19:00', '19:00 - 21:00'],
     maxGuests: 18,
     slotGuestCap: 50,
+    tab: 'Master Database',
     statusIdx: 15,
     cols: 21,
     zones: [
@@ -212,10 +219,12 @@ function webUsageFromRows_(cfg, rows) {
     if (!d || !s) return;
     var zk, units, guests;
     if (cfg.key === 'garden') {
-      zk = webGardenZoneKey_(r[9]);
+      zk = webGardenZoneKey_(r[10]);
       var z = webZoneByKey_(cfg, zk);
       guests = webSeats_(r[8]);
-      units = z.unit === 'tables' ? Math.ceil(guests / 4) : guests;
+      var tv = r[9];
+      if (z.unit === 'tables') units = (tv !== '' && tv !== null && tv !== undefined && isFinite(Number(tv)) && Number(tv) > 0) ? Math.ceil(Number(tv)) : webTablesFor_(guests);
+      else units = guests;
     } else {
       zk = 'RT';
       var gv = r[8];
@@ -241,17 +250,16 @@ function webZoneByKey_(cfg, key) {
 
 function webSheetId_(cfg) {
   var props = PropertiesService.getScriptProperties();
-  if (cfg.key === 'ratch') return props.getProperty('RT_SHEET_ID') || '';
-  if (typeof SHEET_ID !== 'undefined' && SHEET_ID) return SHEET_ID;
-  return props.getProperty('GARDEN_SHEET_ID') || '';
+  if (cfg.key === 'garden') return props.getProperty('GARDEN_WEB_SHEET_ID') || props.getProperty('RT_SHEET_ID') || '';
+  return props.getProperty('RT_SHEET_ID') || '';
 }
 
 function webOpenMaster_(cfg) {
   var id = webSheetId_(cfg);
   if (!id) throw new Error('Spreadsheet id not configured for ' + cfg.key);
   var ss = SpreadsheetApp.openById(id);
-  var sh = ss.getSheetByName(WEB_MASTER);
-  if (!sh) throw new Error('Master Database tab not found for ' + cfg.key);
+  var sh = ss.getSheetByName(cfg.tab || WEB_MASTER);
+  if (!sh) throw new Error('Tab "' + (cfg.tab || WEB_MASTER) + '" not found for ' + cfg.key);
   return { ss: ss, sheet: sh, id: id };
 }
 
@@ -260,14 +268,8 @@ function webReadRows_(cfg, sheet) {
   return last >= 2 ? sheet.getRange(2, 1, last - 1, cfg.cols).getValues() : [];
 }
 
-// Garden prefers the existing loadUsage_() (same numbers as the Google Form); Ratchayothin reads the Master Database
+// both branches count seats from their own tab in the booking spreadsheet only
 function webLoadUsage_(cfg, rows) {
-  if (cfg.key === 'garden' && typeof loadUsage_ === 'function') {
-    var used = loadUsage_();
-    var usage = {};
-    Object.keys(used).forEach(function (k) { usage[k] = { units: used[k], guests: 0 }; });
-    return usage;
-  }
   return webUsageFromRows_(cfg, rows);
 }
 
@@ -413,28 +415,7 @@ function webBookingCode_(cfg, now, existingCodes) {
 function webBuildRow_(cfg, v, now, code) {
   var depositStatus = v.preorder ? WEB_DEPOSIT_WAIT : WEB_DEPOSIT_NONE;
   var note = webOrderNote_(v);
-  if (cfg.key === 'garden') {
-    return [
-      now,                          // A
-      WEB_CHANNEL,                  // B
-      code,                         // C
-      webCell_(v.name),             // D
-      v.phone,                      // E (text)
-      webCell_(v.line),             // F
-      v.iso,                        // G yyyy-MM-dd (text)
-      v.slot,                       // H (text)
-      v.guests,                     // I
-      v.zone.label,                 // J
-      webCell_(v.special),          // K
-      depositStatus,                // L
-      v.amount || 0,                // M
-      '',                           // N
-      WEB_STATUS_PENDING,           // O
-      '-',                          // P
-      note,                         // Q
-      WEB_RECORDER                  // R
-    ];
-  }
+  // same 21 columns for both branches (Garden tab mirrors the Ratchayothin Master Database)
   return [
     now,                            // A
     WEB_CHANNEL,                    // B
@@ -446,7 +427,7 @@ function webBuildRow_(cfg, v, now, code) {
     v.slot,                         // H (text)
     v.guests,                       // I
     v.tables,                       // J
-    v.zone.short,                   // K
+    v.zone.short || v.zone.label,   // K
     webCell_(v.special),            // L
     depositStatus,                  // M
     v.amount || 0,                  // N
@@ -532,9 +513,8 @@ function webPushLine_(cfg, v, code, sheetId) {
 // keep the Google Forms' date lists in sync (best effort)
 function webSyncForms_(cfg) {
   try {
-    if (cfg.key === 'garden') {
-      if (typeof updateAvailableSlots === 'function' && PropertiesService.getScriptProperties().getProperty('MANA_GARDEN_FORM_ID')) updateAvailableSlots();
-    } else if (typeof updateSlotsRatch === 'function' && PropertiesService.getScriptProperties().getProperty('RT_FORM_ID')) {
+    // Garden: the old Google Form reads the old Garden sheet, so it is not synced any more
+    if (cfg.key === 'ratch' && typeof updateSlotsRatch === 'function' && PropertiesService.getScriptProperties().getProperty('RT_FORM_ID')) {
       updateSlotsRatch();
     }
   } catch (err) {
@@ -595,7 +575,7 @@ function webSubmitBooking(payload) {
         var target = m.sheet.getLastRow() + 1;
         m.sheet.getRange(target, 5, 1, 1).setNumberFormat('@');
         m.sheet.getRange(target, 7, 1, 2).setNumberFormat('@');
-        if (cfg.key === 'ratch') m.sheet.getRange(target, 15, 1, 1).setNumberFormat('@');
+        m.sheet.getRange(target, 15, 1, 1).setNumberFormat('@');
         var row = webBuildRow_(cfg, v, now, code);
         m.sheet.getRange(target, 1, 1, row.length).setValues([row]);
         SpreadsheetApp.flush();
@@ -790,7 +770,7 @@ function webCheckSetup() {
     try {
       var m = webOpenMaster_(cfg);
       var rows = webReadRows_(cfg, m.sheet);
-      Logger.log(cfg.name + ': Master Database OK, ' + rows.length + ' rows, ' + Object.keys(webMenuIndex_(b)).length + ' menu items');
+      Logger.log(cfg.name + ': tab "' + cfg.tab + '" OK, ' + rows.length + ' rows, ' + Object.keys(webMenuIndex_(b)).length + ' menu items');
       var av = webGetAvailability(b, '', 2);
       Logger.log(cfg.name + ': availability ok=' + av.ok + (av.ok ? ' open days=' + av.days.filter(function (d) { return d.open; }).length : ' ' + av.error));
     } catch (err) {
@@ -798,7 +778,68 @@ function webCheckSetup() {
     }
   });
   var props = PropertiesService.getScriptProperties();
-  ['LINE_CHANNEL_ACCESS_TOKEN', 'TARGET_GROUP_ID', 'TARGET_USER_ID', 'RT_SHEET_ID', 'RT_TARGET_GROUP_ID'].forEach(function (k) {
+  ['LINE_CHANNEL_ACCESS_TOKEN', 'TARGET_GROUP_ID', 'TARGET_USER_ID', 'RT_SHEET_ID', 'RT_TARGET_GROUP_ID', 'GARDEN_WEB_SHEET_ID'].forEach(function (k) {
     Logger.log('property ' + k + ': ' + (props.getProperty(k) ? 'set' : 'MISSING'));
   });
+}
+
+// Run ONCE from the editor after deploying: copies upcoming (today or later, not cancelled) Garden
+// bookings from the old Garden sheet's 'Master Database' (18 columns) into 'Garden Master Database'.
+// Safe to run again: rows already copied (same code, or same date+slot+phone+name) are skipped.
+function webMigrateGardenUpcoming() {
+  var cfg = webCfg_('garden');
+  var props = PropertiesService.getScriptProperties();
+  var oldId = (typeof SHEET_ID !== 'undefined' && SHEET_ID) ? SHEET_ID : (props.getProperty('GARDEN_SHEET_ID') || '');
+  if (!oldId) throw new Error('Old Garden sheet id not found (SHEET_ID or GARDEN_SHEET_ID)');
+  var dst = webOpenMaster_(cfg);
+  if (oldId === dst.id) throw new Error('Old and new Garden sheets are the same spreadsheet');
+  var oldSh = SpreadsheetApp.openById(oldId).getSheetByName(WEB_MASTER);
+  if (!oldSh) throw new Error('Old Garden sheet has no Master Database tab');
+  var last = oldSh.getLastRow();
+  var oldRows = last >= 2 ? oldSh.getRange(2, 1, last - 1, 18).getValues() : [];
+
+  var keyOf = function (dmy, slot, phone, name) {
+    return dmy + '|' + slot + '|' + String(phone).replace(/\D/g, '').slice(-9) + '|' + String(name).replace(/^'/, '').trim();
+  };
+  var have = {};
+  webReadRows_(cfg, dst.sheet).forEach(function (r) {
+    if (r[2]) have['code:' + String(r[2])] = true;
+    have[keyOf(webNormDate_(r[6]), webNormSlot_(r[7]), r[4], r[3])] = true;
+  });
+
+  var todayIso = Utilities.formatDate(new Date(), WEB_TZ, 'yyyy-MM-dd');
+  var out = [];
+  oldRows.forEach(function (r) {
+    var status = String(r[14] === null || r[14] === undefined ? '' : r[14]);
+    if (status.indexOf(WEB_CANCEL_WORD) > -1) return;
+    var dmy = webNormDate_(r[6]), slot = webNormSlot_(r[7]);
+    if (!dmy || !slot) return;
+    var p = dmy.split('/');
+    var iso = p[2] + '-' + webPad2_(p[1]) + '-' + webPad2_(p[0]);
+    if (iso < todayIso) return;
+    if (r[2] && have['code:' + String(r[2])]) return;
+    var k = keyOf(dmy, slot, r[4], r[3]);
+    if (have[k]) return;
+    have[k] = true;
+    var guests = webSeats_(r[8]);
+    var zoneText = String(r[9] || '');
+    var zone = webZoneByKey_(cfg, webGardenZoneKey_(zoneText));
+    var notes = [r[16], (r[13] && r[13] !== '-') ? r[13] : '', (r[15] && r[15] !== '-') ? r[15] : '']
+      .filter(function (x) { return x !== '' && x !== null && x !== undefined; }).join(' | ');
+    out.push([
+      r[0], r[1], r[2], r[3], String(r[4] === null || r[4] === undefined ? '' : r[4]), r[5],
+      dmy, slot, r[8], zone.unit === 'tables' ? webTablesFor_(guests) : '', zoneText || zone.label,
+      r[10], r[11], r[12] || 0, '', status, '', notes, r[17] || 'migrated', '', ''
+    ]);
+  });
+  if (out.length) {
+    var start = dst.sheet.getLastRow() + 1;
+    dst.sheet.getRange(start, 5, out.length, 1).setNumberFormat('@');
+    dst.sheet.getRange(start, 7, out.length, 2).setNumberFormat('@');
+    dst.sheet.getRange(start, 15, out.length, 1).setNumberFormat('@');
+    dst.sheet.getRange(start, 1, out.length, out[0].length).setValues(out);
+    SpreadsheetApp.flush();
+  }
+  Logger.log('webMigrateGardenUpcoming: copied ' + out.length + ' upcoming Garden booking(s) of ' + oldRows.length + ' old rows');
+  return out.length;
 }

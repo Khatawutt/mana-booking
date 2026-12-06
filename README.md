@@ -34,6 +34,20 @@ tools/build_backend_menu.py      data/*.json -> backend/WebMenuData.gs
 tools/build_pages.py             index.html -> ratch/index.html (รันทุกครั้งที่แก้ index.html)
 ```
 
+## ชีตเก็บการจอง (รวม 2 สาขา — ตั้งแต่ 6/12/2026)
+
+ทั้งสองสาขาบันทึกลงไฟล์เดียว **Mana Group Booking System** (Script property `RT_SHEET_ID`)
+
+| แท็บ | ใช้ทำอะไร |
+|---|---|
+| `Master Database` | การจอง Mana Ratchayothin (เว็บ + พนักงานพิมพ์เอง) · รหัส `RT-...` |
+| `Garden Master Database` | การจอง Mana Garden (เว็บ + พนักงานพิมพ์เอง) · รหัส `MN-...` · คอลัมน์ 21 ช่องเหมือนแท็บ Ratchayothin |
+| `Archive` | การจองเก่าที่ผ่านวันใช้บริการแล้ว ระบบไม่นำมานับที่นั่ง |
+| `Dashboard` | สรุปยอดแยกสาขา (A–B = Ratchayothin, D–E = Garden) |
+
+ตัวนับที่นั่งของแต่ละสาขาอ่านจากแท็บของสาขานั้นเท่านั้น ชีต Garden เดิมและ Google Form ของ Garden ไม่ถูกนับอีกต่อไป
+ย้ายการจอง Garden ที่ยังไม่ถึงวันจากชีตเดิม: รัน `webMigrateGardenUpcoming()` ใน Apps Script หนึ่งครั้ง (รันซ้ำได้ ไม่สร้างแถวซ้ำ)
+
 ## ความปลอดภัย
 
 * รีโปนี้เป็น **public** (GitHub Pages แพ็กเกจฟรีต้องเป็น public) ห้ามใส่ token / รหัสลับ
