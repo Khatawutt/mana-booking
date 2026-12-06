@@ -280,9 +280,17 @@ function webZoneByKey_(cfg, key) {
   return cfg.zones[0];
 }
 
+// Script property BOOKING_SHEET_ID / RT_SHEET_ID; if neither is set and the script is bound to a
+// spreadsheet (Extensions > Apps Script from inside the sheet), that spreadsheet is used.
 function webSheetId_() {
   var props = PropertiesService.getScriptProperties();
-  return props.getProperty('BOOKING_SHEET_ID') || props.getProperty('RT_SHEET_ID') || '';
+  var id = props.getProperty('BOOKING_SHEET_ID') || props.getProperty('RT_SHEET_ID') || '';
+  if (id) return id;
+  try {
+    var active = SpreadsheetApp.getActiveSpreadsheet();
+    if (active) return active.getId();
+  } catch (e) { /* standalone script: no active spreadsheet */ }
+  return '';
 }
 
 // header row -> {field: 0-based column} for every field in WEB_COLS (throws if one is missing)
@@ -300,7 +308,7 @@ function webHeaderIndex_(header) {
 
 function webOpenMaster_() {
   var id = webSheetId_();
-  if (!id) throw new Error('Spreadsheet id not configured (RT_SHEET_ID)');
+  if (!id) throw new Error('Spreadsheet id not configured: Project Settings > Script properties > add RT_SHEET_ID = the id in the sheet URL (between /d/ and /edit)');
   var ss = SpreadsheetApp.openById(id);
   var sh = ss.getSheetByName(WEB_MASTER);
   if (!sh) throw new Error('Tab "' + WEB_MASTER + '" not found');
@@ -851,8 +859,15 @@ function webSetupMasterHeader() {
   Logger.log('Master Database header OK (' + names.length + ' columns)');
 }
 
-// Run once from the editor after pasting: checks the sheet, properties and the menu
+// Run once from the editor after pasting: checks the files, the sheet, properties and the menu
 function webCheckSetup() {
+  var files = [
+    ['WebMenuData.gs', typeof WEB_MENU_GARDEN !== 'undefined' && typeof WEB_MENU_RATCH !== 'undefined'],
+    ['WebQr.gs (only for the old Apps Script page)', typeof WEB_QR_DATA_URI === 'string'],
+    ['doPost(e) -> webApiPost_ (Ratchayothin.gs or own file)', typeof doPost === 'function']
+  ];
+  files.forEach(function (f) { Logger.log((f[1] ? 'OK      ' : 'MISSING ') + f[0]); });
+  Logger.log('spreadsheet id: ' + (webSheetId_() ? webSheetId_() : 'MISSING (set Script property RT_SHEET_ID)'));
   try {
     var m = webOpenMaster_();
     var rows = webReadRows_(m);
@@ -864,8 +879,10 @@ function webCheckSetup() {
   }
   ['garden', 'ratch'].forEach(function (b) {
     var cfg = webCfg_(b);
+    var menu = 'menu MISSING (paste WebMenuData.gs)';
+    try { menu = Object.keys(webMenuIndex_(b)).length + ' menu items'; } catch (e) { /* reported above */ }
     var av = webGetAvailability(b, '', 2);
-    Logger.log(cfg.name + ': ' + Object.keys(webMenuIndex_(b)).length + ' menu items, availability ok=' + av.ok + (av.ok ? ' open days=' + av.days.filter(function (d) { return d.open; }).length : ' ' + av.error));
+    Logger.log(cfg.name + ': ' + menu + ', availability ok=' + av.ok + (av.ok ? ' open days=' + av.days.filter(function (d) { return d.open; }).length : ' ' + av.error));
   });
   var props = PropertiesService.getScriptProperties();
   ['LINE_CHANNEL_ACCESS_TOKEN', 'TARGET_GROUP_ID', 'TARGET_USER_ID', 'RT_SHEET_ID', 'RT_TARGET_GROUP_ID', 'BOOKING_SHEET_ID'].forEach(function (k) {
