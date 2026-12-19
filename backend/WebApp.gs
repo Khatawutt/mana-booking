@@ -570,7 +570,7 @@ function webSummary_(cfg, v, code, duplicate) {
 // google.script.run entry point
 function webSubmitBooking(payload) {
   var cfg = webCfg_(payload && payload.branch);
-  var v, code = '', duplicate = false, sheetId = '';
+  var v, code = '', duplicate = false, sheetId = '', target = 0;
   try {
     var now = new Date();
     v = webValidate_(cfg, payload, now);
@@ -592,7 +592,7 @@ function webSubmitBooking(payload) {
         if (zs.state === 'full') throw webUserError_('\u0e23\u0e2d\u0e1a\u0e19\u0e35\u0e49\u0e40\u0e15\u0e47\u0e21\u0e41\u0e25\u0e49\u0e27 \u0e01\u0e23\u0e38\u0e13\u0e32\u0e40\u0e25\u0e37\u0e2d\u0e01\u0e23\u0e2d\u0e1a/\u0e42\u0e0b\u0e19\u0e2d\u0e37\u0e48\u0e19 / This slot is full, please pick another');
         if (zs.state === 'nofit') throw webUserError_('\u0e17\u0e35\u0e48\u0e19\u0e31\u0e48\u0e07\u0e40\u0e2b\u0e25\u0e37\u0e2d\u0e44\u0e21\u0e48\u0e1e\u0e2d\u0e2a\u0e33\u0e2b\u0e23\u0e31\u0e1a ' + v.guests + ' \u0e17\u0e48\u0e32\u0e19 (\u0e40\u0e2b\u0e25\u0e37\u0e2d ' + zs.remaining + ' ' + (zs.unit === 'tables' ? '\u0e42\u0e15\u0e4a\u0e30' : '\u0e17\u0e35\u0e48\u0e19\u0e31\u0e48\u0e07') + ') / Not enough capacity left for this party');
         code = webBookingCode_(cfg, now, rows.map(function (r) { return r[2]; }));
-        var target = m.sheet.getLastRow() + 1;
+        target = m.sheet.getLastRow() + 1;
         m.sheet.getRange(target, 5, 1, 1).setNumberFormat('@');
         m.sheet.getRange(target, 7, 1, 2).setNumberFormat('@');
         if (cfg.key === 'ratch') m.sheet.getRange(target, 15, 1, 1).setNumberFormat('@');
@@ -612,6 +612,25 @@ function webSubmitBooking(payload) {
   if (!duplicate) {
     try { webPushLine_(cfg, v, code, sheetId); } catch (e2) { Logger.log('LINE push failed: ' + e2); }
     webSyncForms_(cfg);
+    if (v.preorder && v.lines && v.lines.length > 0 && typeof emitBookingAfterSheetWrite === 'function') {
+      try {
+        emitBookingAfterSheetWrite({
+          branchCode: cfg.key === 'ratch' ? 'RATCHAYOTHIN' : 'GARDEN',
+          externalId: code,
+          displayName: v.name,
+          partySize: v.guests,
+          pickupDate: v.iso,
+          pickupSlot: v.slot,
+          requestedAt: new Date().toISOString(),
+          note: v.special || undefined,
+          items: v.lines.map(function (l) {
+            return { name: l.name, quantity: l.qty };
+          })
+        }, sheetId, target);
+      } catch (e3) {
+        Logger.log('CRM booking emitter failed: ' + e3);
+      }
+    }
   }
   return webSummary_(cfg, v, code, duplicate);
 }
