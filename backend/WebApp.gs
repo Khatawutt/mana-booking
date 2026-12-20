@@ -612,6 +612,29 @@ function webSubmitBooking(payload) {
   if (!duplicate) {
     try { webPushLine_(cfg, v, code, sheetId); } catch (e2) { Logger.log('LINE push failed: ' + e2); }
     webSyncForms_(cfg);
+    if (typeof emitReservationToCrmAfterSheetWrite === 'function') {
+      try {
+        var slotStart = String(v.slot || '17:00').match(/^(\d{1,2}):(\d{2})/);
+        var hh = slotStart ? webPad2_(slotStart[1]) : '17';
+        var mm = slotStart ? slotStart[2] : '00';
+        emitReservationToCrmAfterSheetWrite({
+          branchCode: cfg.key === 'ratch' ? 'RATCHAYOTHIN' : 'GARDEN',
+          externalCode: code,
+          guestName: v.name,
+          phone: v.phone,
+          partySize: v.guests,
+          reservedFor: v.iso + 'T' + hh + ':' + mm + ':00+07:00',
+          timeSlot: v.slot,
+          seatingZone: v.zone && v.zone.label ? v.zone.label : '',
+          depositStatus: v.preorder ? 'pending_verify' : 'none',
+          depositAmountBaht: v.amount || 0,
+          status: 'pending',
+          note: v.special || undefined
+        });
+      } catch (e4) {
+        Logger.log('CRM reservation emitter failed: ' + e4);
+      }
+    }
     if (v.preorder && v.lines && v.lines.length > 0 && typeof emitBookingAfterSheetWrite === 'function') {
       try {
         emitBookingAfterSheetWrite({

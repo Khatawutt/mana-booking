@@ -62,3 +62,49 @@ function deterministicKey_(source, stableRecordId) {
   var hex = bytes.map(function (b) { return ('0' + ((b + 256) % 256).toString(16)).slice(-2); }).join('');
   return source + ':' + hex;
 }
+
+/**
+ * Sync every booking (with or without pre-order) into CRM /reservations table.
+ * Script Properties:
+ *   HUB_EMITTER_ENABLED   'true' to enable (defaults to off)
+ *   HUB_RESERVATIONS_URL  e.g. https://mana-smart-crm.vercel.app/api/v1/reservations
+ *   HUB_INTEGRATION_KEY   Branch integration key (GARDEN or RATCHAYOTHIN)
+ */
+function emitReservationToCrmAfterSheetWrite(reservation) {
+  var properties = PropertiesService.getScriptProperties();
+  if (properties.getProperty('HUB_EMITTER_ENABLED') !== 'true') {
+    return { sent: false, reason: 'disabled' };
+  }
+  var url = properties.getProperty('HUB_RESERVATIONS_URL');
+  var key = properties.getProperty('HUB_INTEGRATION_KEY');
+  if (!url || !key) {
+    return { sent: false, reason: 'missing_config' };
+  }
+
+  var payload = {
+    branchCode: String(reservation.branchCode || '').trim().toUpperCase(),
+    externalCode: String(reservation.externalCode || '').trim(),
+    guestName: String(reservation.guestName || '').trim(),
+    phone: String(reservation.phone || '').trim(),
+    partySize: Number(reservation.partySize || 1),
+    reservedFor: String(reservation.reservedFor),
+    timeSlot: reservation.timeSlot ? String(reservation.timeSlot) : undefined,
+    seatingZone: reservation.seatingZone ? String(reservation.seatingZone) : undefined,
+    depositStatus: reservation.depositStatus || 'none',
+    depositAmountBaht: Number(reservation.depositAmountBaht || 0),
+    status: reservation.status || 'pending',
+    source: 'mana-booking',
+    note: reservation.note ? String(reservation.note) : undefined
+  };
+
+  var response = UrlFetchApp.fetch(url, {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { 'x-integration-key': key },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  });
+  var status = response.getResponseCode();
+  if (status < 200 || status >= 300) throw new Error('CRM reservation emitter returned HTTP ' + status);
+  return { sent: true, status: status };
+}
