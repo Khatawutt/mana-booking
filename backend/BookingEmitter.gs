@@ -1,110 +1,436 @@
 /**
- * mana-booking → mana-smart-crm queue event emitter.
- * Call only after the booking row has been successfully written to its Sheet.
+ * mana-booking -> mana-smart-crm sync (reservations + kitchen pre-order tickets).
  *
- * Script Properties:
- *   HUB_EMITTER_ENABLED  'true' to enable (defaults to off)
- *   HUB_EVENTS_URL       e.g. https://mana-smart-crm-dev.vercel.app/api/v1/events
- *   HUB_INTEGRATION_KEY  Branch integration key (GARDEN or RATCHAYOTHIN)
+ * Paste this file into the same Apps Script project as WebApp.gs.
+ * Nothing is sent until Script Property HUB_EMITTER_ENABLED = 'true'.
+ *
+ * Script Properties (Project Settings > Script Properties). Never commit values to the repo.
+ *   HUB_EMITTER_ENABLED              'true' to turn the sync on (anything else = off)
+ *   HUB_BASE_URL                     e.g. https://mana-smart-crm.vercel.app   (no trailing path)
+ *   HUB_INTEGRATION_KEY_RATCHAYOTHIN key = CRM env INTEGRATION_API_KEY_RATCHAYOTHIN
+ *   HUB_INTEGRATION_KEY_GARDEN       key = CRM env INTEGRATION_API_KEY_GARDEN
+ *   (optional) HUB_EVENTS_URL / HUB_RESERVATIONS_URL   full URLs, override HUB_BASE_URL
+ *   (optional) HUB_INTEGRATION_KEY   fallback key when a per-branch key is not set
+ *
+ * One Apps Script project serves both branches and the CRM only accepts a branch's own key on
+ * /api/v1/reservations, so use the two per-branch keys.
+ *
+ * Run from the editor:  crmSetupCheck()  ->  crmBackfillPreview()  ->  crmBackfillRatchayothin() / crmBackfillGarden()
+ * Backfill is idempotent (same booking code = same CRM record), so it is safe to run again or on a daily trigger.
  */
-function emitBookingAfterSheetWrite(booking, sheetId, rowNumber) {
-  var properties = PropertiesService.getScriptProperties();
-  if (properties.getProperty('HUB_EMITTER_ENABLED') !== 'true') {
-    return { sent: false, reason: 'disabled' };
-  }
 
-  var items = Array.isArray(booking.items) ? booking.items : [];
-  if (items.length === 0) return { sent: false, reason: 'no_preorder_items' };
+var HUB_SOURCE = 'mana-booking';
+var HUB_TZ = 'Asia/Bangkok';
+var HUB_MAX_RUN_MS = 270000; // stay under the 6 minute Apps Script limit
 
-  var payload = {
-    eventType: 'booking',
-    source: 'mana-booking',
-    idempotencyKey: deterministicKey_('mana-booking', String(sheetId) + ':' + String(rowNumber)),
-    branchCode: String(booking.branchCode || '').trim().toUpperCase(),
-    externalId: String(booking.externalId || rowNumber),
-    displayName: String(booking.displayName || '').trim(),
-    requestedAt: booking.requestedAt || new Date().toISOString(),
-    items: items.map(function (item) {
-      var normalized = { name: String(item.name || '').trim() };
-      if (item.quantity !== undefined && item.quantity !== null && item.quantity !== '') normalized.quantity = Number(item.quantity);
-      if (item.note) normalized.note = String(item.note);
-      return normalized;
-    })
-  };
-  if (booking.partySize !== undefined && booking.partySize !== null && booking.partySize !== '') {
-    payload.partySize = Number(booking.partySize);
-  }
-  if (booking.pickupDate) payload.pickupDate = String(booking.pickupDate);
-  if (booking.pickupSlot) payload.pickupSlot = String(booking.pickupSlot);
-  if (booking.note) payload.note = String(booking.note);
+// ------------------------------------------------------------------ config
 
-  var url = properties.getProperty('HUB_EVENTS_URL');
-  var key = properties.getProperty('HUB_INTEGRATION_KEY');
-  if (!url || !key) {
-    Logger.log('emitBookingAfterSheetWrite skipped: missing HUB_EVENTS_URL or HUB_INTEGRATION_KEY');
-    return { sent: false, reason: 'missing_config' };
-  }
-
-  var response = UrlFetchApp.fetch(url, {
-    method: 'post',
-    contentType: 'application/json',
-    headers: { 'x-integration-key': key },
-    payload: JSON.stringify(payload),
-    muteHttpExceptions: true
-  });
-  var status = response.getResponseCode();
-  if (status < 200 || status >= 300) throw new Error('CRM booking emitter returned HTTP ' + status);
-  return { sent: true, status: status };
+function hubProp_(name) {
+  return String(PropertiesService.getScriptProperties().getProperty(name) || '').trim();
 }
 
-function deterministicKey_(source, stableRecordId) {
+function hubEnabled_() {
+  return hubProp_('HUB_EMITTER_ENABLED') === 'true';
+}
+
+function hubKey_(branchCode) {
+  return hubProp_('HUB_INTEGRATION_KEY_' + branchCode) || hubProp_('HUB_INTEGRATION_KEY');
+}
+
+/** kind: 'events' | 'reservations' */
+function hubUrl_(kind) {
+  var explicit = hubProp_(kind === 'events' ? 'HUB_EVENTS_URL' : 'HUB_RESERVATIONS_URL');
+  if (explicit) return explicit;
+  var base = hubProp_('HUB_BASE_URL').replace(/\/+$/, '');
+  return base ? base + '/api/v1/' + kind : '';
+}
+
+// ------------------------------------------------------------------ small helpers
+
+function hubClip_(value, max) {
+  var s = String(value === null || value === undefined ? '' : value).replace(/[\u0000-\u001f]+/g, ' ').trim();
+  return s.length > max ? s.substring(0, max) : s;
+}
+
+function hubPad2_(n) {
+  n = String(n);
+  return n.length < 2 ? '0' + n : n;
+}
+
+/** First HH:MM of a slot such as '11:00 - 13:00' -> {h, m}; null when absent. */
+function hubSlotStart_(slot) {
+  var m = String(slot || '').match(/(\d{1,2}):(\d{2})/);
+  return m ? { h: +m[1], m: +m[2] } : null;
+}
+
+/** Last HH:MM of a slot (its end); null when it has only one time. */
+function hubSlotEnd_(slot) {
+  var all = String(slot || '').match(/(\d{1,2}):(\d{2})/g);
+  if (!all || all.length < 2) return null;
+  var m = all[all.length - 1].match(/(\d{1,2}):(\d{2})/);
+  return { h: +m[1], m: +m[2] };
+}
+
+function hubIsoAt_(iso, hm) {
+  return iso + 'T' + hubPad2_(hm.h) + ':' + hubPad2_(hm.m) + ':00+07:00';
+}
+
+/** Whole-second ISO timestamp so a live emit and a later backfill build the same payload. */
+function hubRequestedAt_(dateOrMs) {
+  var ms = (Object.prototype.toString.call(dateOrMs) === '[object Date]') ? dateOrMs.getTime() : Number(dateOrMs);
+  if (!isFinite(ms)) ms = new Date().getTime();
+  return new Date(Math.floor(ms / 1000) * 1000).toISOString();
+}
+
+function hubDeterministicKey_(source, stableRecordId) {
   var bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, source + ':' + stableRecordId);
   var hex = bytes.map(function (b) { return ('0' + ((b + 256) % 256).toString(16)).slice(-2); }).join('');
   return source + ':' + hex;
 }
 
+// kept for callers of the previous version
+function deterministicKey_(source, stableRecordId) {
+  return hubDeterministicKey_(source, stableRecordId);
+}
+
+// ------------------------------------------------------------------ payload builders (pure)
+
 /**
- * Sync every booking (with or without pre-order) into CRM /reservations table.
- * Script Properties:
- *   HUB_EMITTER_ENABLED   'true' to enable (defaults to off)
- *   HUB_RESERVATIONS_URL  e.g. https://mana-smart-crm.vercel.app/api/v1/reservations
- *   HUB_INTEGRATION_KEY   Branch integration key (GARDEN or RATCHAYOTHIN)
+ * r: {branchCode, externalCode, guestName, phone, partySize, reservedFor, timeSlot, seatingZone,
+ *     depositStatus, depositAmountBaht, status, note}
+ * Field limits mirror the CRM schema (POST /api/v1/reservations); over-long text is clipped, not rejected.
  */
-function emitReservationToCrmAfterSheetWrite(reservation) {
-  var properties = PropertiesService.getScriptProperties();
-  if (properties.getProperty('HUB_EMITTER_ENABLED') !== 'true') {
-    return { sent: false, reason: 'disabled' };
-  }
-  var url = properties.getProperty('HUB_RESERVATIONS_URL');
-  var key = properties.getProperty('HUB_INTEGRATION_KEY');
-  if (!url || !key) {
-    return { sent: false, reason: 'missing_config' };
-  }
-
+function hubReservationPayload_(r) {
   var payload = {
-    branchCode: String(reservation.branchCode || '').trim().toUpperCase(),
-    externalCode: String(reservation.externalCode || '').trim(),
-    guestName: String(reservation.guestName || '').trim(),
-    phone: String(reservation.phone || '').trim(),
-    partySize: Number(reservation.partySize || 1),
-    reservedFor: String(reservation.reservedFor),
-    timeSlot: reservation.timeSlot ? String(reservation.timeSlot) : undefined,
-    seatingZone: reservation.seatingZone ? String(reservation.seatingZone) : undefined,
-    depositStatus: reservation.depositStatus || 'none',
-    depositAmountBaht: Number(reservation.depositAmountBaht || 0),
-    status: reservation.status || 'pending',
-    source: 'mana-booking',
-    note: reservation.note ? String(reservation.note) : undefined
+    branchCode: String(r.branchCode || '').trim().toUpperCase(),
+    externalCode: hubClip_(r.externalCode, 60),
+    guestName: hubClip_(r.guestName, 100),
+    phone: String(r.phone || '').trim(),
+    partySize: Math.min(200, Math.max(1, Math.floor(Number(r.partySize) || 1))),
+    reservedFor: String(r.reservedFor),
+    depositStatus: r.depositStatus || 'none',
+    depositAmountBaht: Math.min(1000000, Math.max(0, Number(r.depositAmountBaht) || 0)),
+    status: r.status === 'confirmed' ? 'confirmed' : 'pending',
+    source: HUB_SOURCE
   };
+  var timeSlot = hubClip_(r.timeSlot, 40);
+  var zone = hubClip_(r.seatingZone, 80);
+  var note = hubClip_(r.note, 300);
+  if (timeSlot) payload.timeSlot = timeSlot;
+  if (zone) payload.seatingZone = zone;
+  if (note) payload.note = note;
+  return payload;
+}
 
-  var response = UrlFetchApp.fetch(url, {
-    method: 'post',
-    contentType: 'application/json',
-    headers: { 'x-integration-key': key },
-    payload: JSON.stringify(payload),
-    muteHttpExceptions: true
+/**
+ * b: {branchCode, externalId, displayName, partySize, pickupDate, pickupSlot, requestedAt, note, items:[{name, quantity}]}
+ * The idempotency key comes from branch + booking code only, so a retry or backfill can never create a second ticket.
+ */
+function hubBookingEventPayload_(b) {
+  var branchCode = String(b.branchCode || '').trim().toUpperCase();
+  var externalId = hubClip_(b.externalId, 120);
+  var items = [];
+  (Array.isArray(b.items) ? b.items : []).forEach(function (item) {
+    var name = hubClip_(item && item.name, 160);
+    if (!name || items.length >= 100) return;
+    var normalized = { name: name };
+    var qty = Number(item.quantity);
+    if (isFinite(qty) && qty > 0) normalized.quantity = Math.min(1000, qty);
+    items.push(normalized);
   });
-  var status = response.getResponseCode();
-  if (status < 200 || status >= 300) throw new Error('CRM reservation emitter returned HTTP ' + status);
-  return { sent: true, status: status };
+  var payload = {
+    eventType: 'booking',
+    source: HUB_SOURCE,
+    idempotencyKey: hubDeterministicKey_(HUB_SOURCE, branchCode + ':' + externalId),
+    branchCode: branchCode,
+    externalId: externalId,
+    displayName: hubClip_(b.displayName, 120),
+    requestedAt: b.requestedAt || hubRequestedAt_(new Date()),
+    items: items
+  };
+  var party = Math.floor(Number(b.partySize));
+  if (isFinite(party) && party >= 1) payload.partySize = Math.min(500, party);
+  if (b.pickupDate) payload.pickupDate = String(b.pickupDate);
+  var slot = hubClip_(b.pickupSlot, 80);
+  if (slot) payload.pickupSlot = slot;
+  var note = hubClip_(b.note, 1000);
+  if (note) payload.note = note;
+  return payload;
+}
+
+// ------------------------------------------------------------------ transport
+
+/**
+ * POST JSON with one retry on network errors / 5xx. 4xx is never retried (the payload or key is wrong).
+ * opts.conflictIsOk: treat HTTP 409 as success (the CRM already holds this record).
+ */
+function hubPost_(url, key, payload, opts) {
+  opts = opts || {};
+  var lastError = null;
+  for (var attempt = 1; attempt <= 2; attempt++) {
+    try {
+      var res = UrlFetchApp.fetch(url, {
+        method: 'post',
+        contentType: 'application/json',
+        headers: { 'x-integration-key': key },
+        payload: JSON.stringify(payload),
+        muteHttpExceptions: true
+      });
+      var status = res.getResponseCode();
+      var body = String(res.getContentText() || '');
+      if (status >= 200 && status < 300) return { sent: true, status: status, body: body };
+      if (status === 409 && opts.conflictIsOk) return { sent: false, reason: 'already_exists', status: status };
+      var err = new Error('CRM HTTP ' + status + ' ' + body.substring(0, 300));
+      if (status >= 400 && status < 500) { err.noRetry = true; throw err; }
+      lastError = err;
+    } catch (e) {
+      if (e && e.noRetry) throw e;
+      lastError = e;
+    }
+    if (attempt < 2) Utilities.sleep(800);
+  }
+  throw lastError;
+}
+
+function hubPrepare_(kind, branchCode) {
+  if (!hubEnabled_()) return { skip: { sent: false, reason: 'disabled' } };
+  var url = hubUrl_(kind);
+  var key = hubKey_(branchCode);
+  if (!url || !key) {
+    Logger.log('CRM sync skipped (' + kind + ', ' + branchCode + '): missing HUB_BASE_URL/HUB_' + kind.toUpperCase() + '_URL or integration key');
+    return { skip: { sent: false, reason: 'missing_config' } };
+  }
+  return { url: url, key: key };
+}
+
+// ------------------------------------------------------------------ senders (called from WebApp.gs after the sheet row is saved)
+
+/** Sync a booking (with or without pre-order) into CRM /reservations. Throws on failure; caller logs. */
+function emitReservationToCrmAfterSheetWrite(reservation) {
+  var payload = hubReservationPayload_(reservation);
+  var cfg = hubPrepare_('reservations', payload.branchCode);
+  if (cfg.skip) return cfg.skip;
+  return hubPost_(cfg.url, cfg.key, payload);
+}
+
+/** Send a pre-order booking to the kitchen queue. 2nd/3rd args are kept for the old signature and ignored. */
+function emitBookingAfterSheetWrite(booking, sheetId, rowNumber) {
+  var items = Array.isArray(booking.items) ? booking.items : [];
+  if (items.length === 0) return { sent: false, reason: 'no_preorder_items' };
+  var payload = hubBookingEventPayload_({
+    branchCode: booking.branchCode,
+    externalId: booking.externalId || rowNumber,
+    displayName: booking.displayName,
+    partySize: booking.partySize,
+    pickupDate: booking.pickupDate,
+    pickupSlot: booking.pickupSlot,
+    requestedAt: booking.requestedAt ? hubRequestedAt_(Date.parse(booking.requestedAt)) : undefined,
+    note: booking.note,
+    items: items.map(function (i) { return { name: i.name, quantity: i.quantity }; })
+  });
+  var cfg = hubPrepare_('events', payload.branchCode);
+  if (cfg.skip) return cfg.skip;
+  return hubPost_(cfg.url, cfg.key, payload, { conflictIsOk: true });
+}
+
+// ------------------------------------------------------------------ backfill from the Master Database
+
+var HUB_BRANCH_CODE_ = { garden: 'GARDEN', ratch: 'RATCHAYOTHIN' };
+
+function hubCellText_(v) {
+  return String(v === null || v === undefined ? '' : v).replace(/^'/, '').trim();
+}
+
+/** Date | 'yyyy-MM-dd' | 'd/M/yyyy' -> 'yyyy-MM-dd' ('' if unknown) */
+function hubIsoFromCell_(v) {
+  if (v === null || v === undefined || v === '') return '';
+  if (Object.prototype.toString.call(v) === '[object Date]') {
+    return isNaN(v.getTime()) ? '' : Utilities.formatDate(v, HUB_TZ, 'yyyy-MM-dd');
+  }
+  var s = String(v).trim(), m;
+  if ((m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) return m[1] + '-' + hubPad2_(m[2]) + '-' + hubPad2_(m[3]);
+  if ((m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/))) return m[3] + '-' + hubPad2_(m[2]) + '-' + hubPad2_(m[1]);
+  return '';
+}
+
+/** 'name x qty' lines -> [{name, quantity}] (split on the last ' x ') */
+function hubParseItems_(text, separator) {
+  var out = [];
+  String(text || '').split(separator).forEach(function (line) {
+    var s = String(line).trim();
+    var i = s.lastIndexOf(' x ');
+    if (i < 1) return;
+    var qty = parseInt(s.substring(i + 3), 10);
+    if (!isFinite(qty) || qty < 1) return;
+    out.push({ name: s.substring(0, i).trim(), quantity: qty });
+  });
+  return out;
+}
+
+/**
+ * Master Database row -> booking summary, or null if the row is not a live web booking.
+ * Column layout follows webBuildRow_ in WebApp.gs.
+ */
+function hubRowToBooking_(branchKey, row) {
+  var isRatch = branchKey === 'ratch';
+  var recorder = hubCellText_(row[isRatch ? 18 : 17]);
+  if (recorder !== (typeof WEB_RECORDER !== 'undefined' ? WEB_RECORDER : 'Web')) return null;
+  var status = hubCellText_(row[isRatch ? 15 : 14]);
+  var cancelWord = typeof WEB_CANCEL_WORD !== 'undefined' ? WEB_CANCEL_WORD : '';
+  if (cancelWord && status.indexOf(cancelWord) > -1) return null;
+
+  var code = hubCellText_(row[2]);
+  var iso = hubIsoFromCell_(row[6]);
+  var slotRaw = hubCellText_(row[7]);
+  var slot = (typeof webNormSlot_ === 'function' ? webNormSlot_(slotRaw) : '') || slotRaw;
+  var start = hubSlotStart_(slot);
+  var phone = hubCellText_(row[4]).replace(/[^\d+]/g, '');
+  if (!code || !iso || !start || phone.length < 8) return null;
+
+  var depositText = hubCellText_(row[isRatch ? 12 : 11]);
+  var amount = Number(row[isRatch ? 13 : 12]) || 0;
+  var depositStatus = 'none';
+  if (typeof WEB_DEPOSIT_NONE !== 'undefined' && depositText === WEB_DEPOSIT_NONE) depositStatus = 'none';
+  else if (amount > 0) depositStatus = 'pending_verify';
+
+  var items;
+  if (isRatch) {
+    items = hubParseItems_(row[20], '\n');
+  } else {
+    // Garden keeps the order in the note column: '<label> <total> <unit>: a x 1 ; b x 2 | <transfer ref>'
+    var note = hubCellText_(row[16]).split(' | ')[0];
+    items = hubParseItems_(note.substring(note.indexOf(':') + 1), ' ; ');
+  }
+
+  var ts = row[0];
+  return {
+    code: code,
+    name: hubCellText_(row[3]),
+    phone: phone,
+    guests: Number(row[8]) || 1,
+    iso: iso,
+    slot: slot,
+    zoneLabel: isRatch ? hubCellText_(row[10]) : hubCellText_(row[9]),
+    special: hubCellText_(row[isRatch ? 11 : 10]),
+    depositStatus: depositStatus,
+    amount: amount,
+    items: items,
+    requestedAtMs: (Object.prototype.toString.call(ts) === '[object Date]') ? ts.getTime() : NaN
+  };
+}
+
+/** dryRun=true only logs what would be sent. Returns counts. */
+function hubBackfillBranch_(branchKey, dryRun) {
+  var started = new Date().getTime();
+  var branchCode = HUB_BRANCH_CODE_[branchKey];
+  var result = { branch: branchCode, rows: 0, reservations: 0, tickets: 0, skipped: 0, failed: 0, stoppedEarly: false };
+  if (!dryRun && !hubEnabled_()) {
+    Logger.log('HUB_EMITTER_ENABLED is not "true": nothing sent. Use crmBackfillPreview() to dry-run.');
+    return result;
+  }
+  var cfg = webCfg_(branchKey);
+  var master = webOpenMaster_(cfg);
+  var rows = webReadRows_(cfg, master.sheet);
+  var now = new Date();
+  var today = Utilities.formatDate(now, HUB_TZ, 'yyyy-MM-dd');
+  var nowMs = now.getTime();
+
+  for (var i = 0; i < rows.length; i++) {
+    if (new Date().getTime() - started > HUB_MAX_RUN_MS) { result.stoppedEarly = true; break; }
+    var b = hubRowToBooking_(branchKey, rows[i]);
+    if (!b || b.iso < today) { result.skipped++; continue; }
+    result.rows++;
+
+    var reservation = {
+      branchCode: branchCode,
+      externalCode: b.code,
+      guestName: b.name,
+      phone: b.phone,
+      partySize: b.guests,
+      reservedFor: hubIsoAt_(b.iso, hubSlotStart_(b.slot)),
+      timeSlot: b.slot,
+      seatingZone: b.zoneLabel,
+      depositStatus: b.depositStatus,
+      depositAmountBaht: b.amount,
+      status: 'pending',
+      note: b.special
+    };
+    try {
+      if (dryRun) Logger.log('[dry-run] reservation ' + b.code + ' ' + b.iso + ' ' + b.slot + ' x' + b.guests + (b.items.length ? ' +preorder(' + b.items.length + ')' : ''));
+      else emitReservationToCrmAfterSheetWrite(reservation);
+      result.reservations++;
+    } catch (e) {
+      result.failed++;
+      Logger.log('backfill reservation ' + b.code + ' failed: ' + e);
+      continue;
+    }
+
+    if (b.items.length === 0) continue;
+    // do not create a kitchen ticket for a slot that has already ended
+    var end = hubSlotEnd_(b.slot);
+    if (end && b.iso === today && Date.parse(hubIsoAt_(b.iso, end)) < nowMs) continue;
+    try {
+      if (!dryRun) {
+        emitBookingAfterSheetWrite({
+          branchCode: branchCode,
+          externalId: b.code,
+          displayName: b.name,
+          partySize: b.guests,
+          pickupDate: b.iso,
+          pickupSlot: b.slot,
+          requestedAt: hubRequestedAt_(b.requestedAtMs),
+          note: b.special,
+          items: b.items
+        });
+      }
+      result.tickets++;
+    } catch (e2) {
+      result.failed++;
+      Logger.log('backfill ticket ' + b.code + ' failed: ' + e2);
+    }
+  }
+  Logger.log((dryRun ? '[dry-run] ' : '') + JSON.stringify(result));
+  return result;
+}
+
+function crmBackfillPreview() {
+  hubBackfillBranch_('ratch', true);
+  hubBackfillBranch_('garden', true);
+}
+function crmBackfillRatchayothin() { return hubBackfillBranch_('ratch', false); }
+function crmBackfillGarden() { return hubBackfillBranch_('garden', false); }
+/** Attach this one to a daily time-driven trigger (e.g. 06:00) as a safety net. */
+function crmBackfillAll() {
+  hubBackfillBranch_('ratch', false);
+  hubBackfillBranch_('garden', false);
+}
+
+// ------------------------------------------------------------------ setup check
+
+/** Run once after setting Script Properties. Shows which settings exist (never the key values) and whether the CRM answers. */
+function crmSetupCheck() {
+  var lines = [];
+  lines.push('HUB_EMITTER_ENABLED = ' + (hubEnabled_() ? 'true' : 'OFF (set to true to start syncing)'));
+  ['events', 'reservations'].forEach(function (kind) {
+    lines.push('CRM ' + kind + ' URL = ' + (hubUrl_(kind) || 'MISSING (set HUB_BASE_URL)'));
+  });
+  ['RATCHAYOTHIN', 'GARDEN'].forEach(function (code) {
+    var perBranch = !!hubProp_('HUB_INTEGRATION_KEY_' + code);
+    var fallback = !!hubProp_('HUB_INTEGRATION_KEY');
+    lines.push('key ' + code + ' = ' + (perBranch ? 'set' : (fallback ? 'using HUB_INTEGRATION_KEY fallback (reservations need a per-branch key)' : 'MISSING')));
+  });
+  // An empty body is rejected by the CRM with HTTP 400 before any auth or write, so this only proves the route is reachable.
+  ['events', 'reservations'].forEach(function (kind) {
+    var url = hubUrl_(kind);
+    if (!url) return;
+    try {
+      var res = UrlFetchApp.fetch(url, { method: 'post', contentType: 'application/json', payload: '{}', muteHttpExceptions: true });
+      var code = res.getResponseCode();
+      lines.push('reach ' + kind + ' = HTTP ' + code + (code === 400 ? ' (OK: route is live)' : ' (expected 400)'));
+    } catch (e) {
+      lines.push('reach ' + kind + ' = ERROR ' + e);
+    }
+  });
+  Logger.log(lines.join('\n'));
+  return lines;
 }

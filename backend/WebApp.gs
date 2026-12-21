@@ -644,7 +644,7 @@ function webSubmitBooking(payload) {
           partySize: v.guests,
           pickupDate: v.iso,
           pickupSlot: v.slot,
-          requestedAt: new Date().toISOString(),
+          requestedAt: now.toISOString(),
           note: v.special || undefined,
           items: v.lines.map(function (l) {
             return { name: l.name, quantity: l.qty };
