@@ -47,6 +47,8 @@ tools/build_pages.py             index.html -> ratch/index.html (รันทุ
 `backend/BookingEmitter.gs` ส่งการจองเข้า CRM 2 ทาง: `/api/v1/reservations` (ทุกการจอง → หน้า Reservations) และ `/api/v1/events` (เฉพาะที่สั่งอาหารล่วงหน้า → หน้าจอครัว /kds)
 **ปิดอยู่เป็นค่าเริ่มต้น** จนกว่าจะตั้ง Script Property `HUB_EMITTER_ENABLED = true` — ตั้งค่าและขั้นตอนเปิดใช้อยู่ในหัวไฟล์ `BookingEmitter.gs`
 
+* Pre-order ของ Ratchayothin เข้าหน้าจอครัวผ่าน `webPushToKds_` อยู่แล้ว ค่าเริ่มต้นจึงส่ง `/api/v1/events` เฉพาะ Garden (`HUB_TICKET_BRANCHES`) เพื่อไม่ให้ครัวเห็นออเดอร์ซ้ำ
+* อ่านชีตตามชื่อหัวตาราง (แท็บรวม 25 คอลัมน์) และส่งเฉพาะแถวที่คอลัมน์ "สาขา" ตรงกับสาขานั้น
 * ใช้คีย์แยกสาขา `HUB_INTEGRATION_KEY_RATCHAYOTHIN` / `HUB_INTEGRATION_KEY_GARDEN` (ค่าจริงเก็บใน Script Properties เท่านั้น ห้ามใส่ใน repo)
 * `crmBackfillPreview()` ดูว่าจะส่งอะไร → `crmBackfillRatchayothin()` / `crmBackfillGarden()` ส่งการจองที่มีอยู่แล้วเข้า CRM (ส่งซ้ำได้ ไม่เกิดรายการซ้ำ)
 * ทดสอบโค้ดฝั่งส่ง: `node --test tools/test_emitter.js`

@@ -164,7 +164,7 @@ test('booking without items never calls the CRM', () => {
   assert.equal(calls.length, 0);
 });
 
-// ---------------------------------------------------------------- sheet rows (uses the real webBuildRow_)
+// ---------------------------------------------------------------- sheet rows (uses the real webMasterLayout_ + webBuildRow_)
 
 function validated(over = {}) {
   return {
@@ -174,16 +174,37 @@ function validated(over = {}) {
   };
 }
 
-for (const branch of ['ratch', 'garden']) {
-  test(`row built by webBuildRow_ round-trips through hubRowToBooking_ (${branch})`, () => {
+/** Header row of the live 'Master Database' tab (one tab, both branches). */
+const LIVE_HEADERS = ['เวลาที่จอง', 'รหัสจอง', 'เลขคิว', 'สาขา', 'ช่องทางการจอง', 'พนักงานที่รับ', 'วันที่', 'รอบเวลา', 'โซนที่นั่ง', 'ชื่อ', 'เบอร์โทร', 'LINE ID', 'จำนวนท่าน', 'โต๊ะที่ใช้', 'ความต้องการพิเศษ', 'สั่งล่วงหน้า', 'สถานะการมัดจำ', 'จำนวนเงินมัดจำ (บาท)', 'อ้างอิงการโอน', 'สถานะการจอง', 'หมายเลขโต๊ะ', 'บันทึกของพนักงาน', 'ผู้ลงข้อมูล', 'ยอดอาหารรวม (บาท)', 'รายการอาหารที่สั่ง'];
+
+/** headers = [] gives the old fixed layouts (21 columns Ratchayothin, 18 columns Garden). */
+function layoutFor(ctx, branch, headers = LIVE_HEADERS) {
+  ctx.__sheet = {
+    getLastColumn: () => headers.length,
+    getLastRow: () => (headers.length ? 1 : 0),
+    getRange: () => ({ getValues: () => [headers.slice()] })
+  };
+  return vm.runInContext(`webMasterLayout_(webCfg_('${branch}'), __sheet)`, ctx);
+}
+
+function buildRow(ctx, branch, v, now, code, layout) {
+  Object.assign(ctx, { __v: v, __now: now, __code: code, __layout: layout });
+  return vm.runInContext(`webBuildRow_(webCfg_('${branch}'), __v, __now, __code, '', null, 2, __layout)`, ctx);
+}
+
+function readRow(ctx, branch, row, layout) {
+  Object.assign(ctx, { __row: row, __layout: layout });
+  return j(ctx, `hubRowToBooking_('${branch}', __row, __layout)`);
+}
+
+for (const [layoutName, headers] of [['live 25-column', LIVE_HEADERS], ['old fixed', []]]) for (const branch of ['ratch', 'garden']) {
+  test(`row built by webBuildRow_ round-trips through hubRowToBooking_ (${layoutName}, ${branch})`, () => {
     const { ctx } = load();
     const now = new Date('2026-12-21T04:18:30.456Z');
-    ctx.__cfg = vm.runInContext(`webCfg_('${branch}')`, ctx);
-    ctx.__v = validated(branch === 'garden' ? { zone: { key: 'PITI', label: 'บ้านปิติ Baan Piti' }, slot: '17:00 - 19:00' } : {});
-    ctx.__now = now;
-    const row = vm.runInContext('webBuildRow_(__cfg, __v, __now, "CODE-1")', ctx);
-    ctx.__row = row;
-    const b = j(ctx, `hubRowToBooking_('${branch}', __row)`);
+    const layout = layoutFor(ctx, branch, headers);
+    assert.equal(layout.dynamic, headers.length > 0);
+    const v = validated(branch === 'garden' ? { zone: { key: 'PITI', label: 'บ้านปิติ Baan Piti' }, slot: '17:00 - 19:00' } : {});
+    const b = readRow(ctx, branch, buildRow(ctx, branch, v, now, 'CODE-1', layout), layout);
     assert.equal(b.code, 'CODE-1');
     assert.equal(b.name, 'ชมเดือน ฉัตรสุธามาศ');
     assert.equal(b.phone, '0812345678');
@@ -197,47 +218,47 @@ for (const branch of ['ratch', 'garden']) {
     assert.equal(b.slot, branch === 'garden' ? '17:00 - 19:00' : '11:00 - 13:00');
   });
 
-  test(`no pre-order -> no items, deposit none (${branch})`, () => {
+  test(`no pre-order -> no items, deposit none (${layoutName}, ${branch})`, () => {
     const { ctx } = load();
-    ctx.__cfg = vm.runInContext(`webCfg_('${branch}')`, ctx);
-    ctx.__v = validated({ preorder: false, lines: [], foodTotal: 0, amount: 0, reference: '', zone: branch === 'garden' ? { key: 'MANA', label: 'Mana Garden Cafe' } : validated().zone, slot: branch === 'garden' ? '17:00 - 19:00' : '11:00 - 13:00' });
-    ctx.__now = new Date();
-    ctx.__row = vm.runInContext('webBuildRow_(__cfg, __v, __now, "CODE-2")', ctx);
-    const b = j(ctx, `hubRowToBooking_('${branch}', __row)`);
+    const layout = layoutFor(ctx, branch, headers);
+    const v = validated({ preorder: false, lines: [], foodTotal: 0, amount: 0, reference: '', zone: branch === 'garden' ? { key: 'MANA', label: 'Mana Garden Cafe' } : validated().zone, slot: branch === 'garden' ? '17:00 - 19:00' : '11:00 - 13:00' });
+    const b = readRow(ctx, branch, buildRow(ctx, branch, v, new Date(), 'CODE-2', layout), layout);
     assert.deepEqual(b.items, []);
     assert.equal(b.depositStatus, 'none');
   });
 }
 
-test('rows from the Google Form, cancelled rows and bad rows are ignored', () => {
+test('other-branch, Google Form, cancelled and incomplete rows are ignored; confirmed rows keep their status', () => {
   const { ctx } = load();
-  ctx.__cfg = vm.runInContext("webCfg_('ratch')", ctx);
-  ctx.__v = validated();
-  ctx.__now = new Date();
-  const good = vm.runInContext('webBuildRow_(__cfg, __v, __now, "RT-1")', ctx);
-  const form = good.slice(); form[18] = 'Form';
-  const cancelled = good.slice(); cancelled[15] = 'ยกเลิก';
-  const noPhone = good.slice(); noPhone[4] = '';
-  ctx.__rows = [good, form, cancelled, noPhone];
-  const out = j(ctx, "__rows.map(function (r) { return hubRowToBooking_('ratch', r) ? 'ok' : 'skip'; })");
-  assert.deepEqual(out, ['ok', 'skip', 'skip', 'skip']);
+  const layout = layoutFor(ctx, 'ratch');
+  const good = buildRow(ctx, 'ratch', validated(), new Date(), 'RT-1', layout);
+  const edit = (field, value) => { const r = good.slice(); r[layout.col[field]] = value; return r; };
+  assert.equal(readRow(ctx, 'ratch', good, layout).status, 'pending');
+  assert.equal(readRow(ctx, 'ratch', edit('status', 'ยืนยันแล้ว'), layout).status, 'confirmed');
+  assert.equal(readRow(ctx, 'garden', good, layout), null);
+  for (const [field, value] of [['branch', 'Mana Garden'], ['branch', ''], ['recorder', 'Form'], ['status', 'ยกเลิก'], ['phone', ''], ['date', '']]) {
+    assert.equal(readRow(ctx, 'ratch', edit(field, value), layout), null, field + '=' + value);
+  }
+  // a row written with the old column order into the new tab (seen on 23 Dec) must not be sent
+  const shifted = new Array(25).fill('');
+  shifted[0] = '2026-12-23 14:55'; shifted[1] = 'เว็บ Web'; shifted[2] = 'RT-261223-001';
+  assert.equal(readRow(ctx, 'ratch', shifted, layout), null);
 });
 
 // ---------------------------------------------------------------- backfill
 
-function backfillCtx(rowsFor, respond) {
-  const loaded = load(ENABLED, respond);
+function backfillCtx(rowsFor, respond, props = {}) {
+  const loaded = load({ ...ENABLED, ...props }, respond);
   const { ctx } = loaded;
-  ctx.webOpenMaster_ = () => ({ id: 'sheet', sheet: {}, ss: {} });
+  ctx.webOpenMaster_ = (cfg) => ({ id: 'sheet', sheet: {}, ss: {}, layout: layoutFor(ctx, cfg.key) });
   ctx.webReadRows_ = (cfg) => rowsFor(cfg.key);
   return loaded;
 }
 
 function buildRows(ctx, branch, specs) {
-  const cfg = vm.runInContext(`webCfg_('${branch}')`, ctx);
+  const layout = layoutFor(ctx, branch);
   return specs.map((s) => {
-    ctx.__cfg = cfg; ctx.__v = s.v; ctx.__now = s.now || new Date();
-    const row = vm.runInContext('webBuildRow_(__cfg, __v, __now, "' + s.code + '")', ctx);
+    const row = buildRow(ctx, branch, s.v, s.now || new Date(), s.code, layout);
     if (s.patch) s.patch(row);
     return row;
   });
@@ -249,13 +270,13 @@ test('backfill sends upcoming web bookings only, dry run sends nothing, reruns a
   const yesterday = fmtDate(new Date(Date.now() - 86400e3), 'x', 'yyyy-MM-dd');
   const dmy = (iso) => { const [y, m, d] = iso.split('-'); return `${+d}/${+m}/${y}`; };
 
-  const loaded = backfillCtx(() => rows, () => ({ code: 201, body: '{}' }));
+  const loaded = backfillCtx(() => rows, () => ({ code: 201, body: '{}' }), { HUB_TICKET_BRANCHES: 'GARDEN, RATCHAYOTHIN' });
   const { ctx, calls } = loaded;
   const rows = buildRows(ctx, 'ratch', [
     { code: 'RT-A', v: validated({ iso: tomorrow, dmy: dmy(tomorrow) }) },
     { code: 'RT-B', v: validated({ iso: tomorrow, dmy: dmy(tomorrow), preorder: false, lines: [], foodTotal: 0, amount: 0, reference: '' }) },
     { code: 'RT-C', v: validated({ iso: yesterday, dmy: dmy(yesterday) }) },
-    { code: 'RT-D', v: validated({ iso: tomorrow, dmy: dmy(tomorrow) }), patch: (r) => { r[15] = 'ยกเลิก'; } }
+    { code: 'RT-D', v: validated({ iso: tomorrow, dmy: dmy(tomorrow) }), patch: (r) => { r[LIVE_HEADERS.indexOf('สถานะการจอง')] = 'ยกเลิก'; } }
   ]);
 
   vm.runInContext("hubBackfillBranch_('ratch', true)", ctx);
@@ -285,7 +306,7 @@ test('live emit and backfill build the same ticket (same key, same requestedAt)'
   const tomorrow = fmtDate(new Date(Date.now() + 86400e3), 'x', 'yyyy-MM-dd');
   const dmy = (iso) => { const [y, m, d] = iso.split('-'); return `${+d}/${+m}/${y}`; };
   const submittedAt = new Date('2026-12-21T04:18:30.789Z');
-  const loaded = backfillCtx(() => rows, () => ({ code: 201, body: '{}' }));
+  const loaded = backfillCtx(() => rows, () => ({ code: 201, body: '{}' }), { HUB_TICKET_BRANCHES: 'GARDEN, RATCHAYOTHIN' });
   const { ctx, calls } = loaded;
   const v = validated({ iso: tomorrow, dmy: dmy(tomorrow) });
   const rows = buildRows(ctx, 'ratch', [{ code: 'RT-261221-001', v, now: submittedAt }]);
@@ -297,6 +318,27 @@ test('live emit and backfill build the same ticket (same key, same requestedAt)'
   const events = calls.filter((c) => c.url.endsWith('/events'));
   assert.equal(events.length, 2);
   assert.deepEqual(events[0].body, events[1].body);
+});
+
+test('by default only Garden pre-orders become CRM kitchen tickets (Ratchayothin already reaches /kds via webPushToKds_)', () => {
+  const tomorrow = fmtDate(new Date(Date.now() + 86400e3), 'x', 'yyyy-MM-dd');
+  const [y, m, d] = tomorrow.split('-');
+  const rows = {};
+  const { ctx, calls } = backfillCtx((key) => rows[key], () => ({ code: 201, body: '{}' }));
+  const v = validated({ iso: tomorrow, dmy: `${+d}/${+m}/${y}` });
+  // one shared tab: both branches read the same rows
+  rows.ratch = rows.garden = [
+    ...buildRows(ctx, 'ratch', [{ code: 'RT-1', v }]),
+    ...buildRows(ctx, 'garden', [{ code: 'MN-1', v: { ...v, slot: '17:00 - 19:00', zone: { key: 'PITI', label: 'บ้านปิติ Baan Piti' } } }])
+  ];
+  vm.runInContext('crmBackfillAll()', ctx);
+  assert.deepEqual(calls.map((c) => c.url.split('/').pop() + ' ' + c.body.externalCode + ' ' + c.body.externalId + ' ' + c.body.branchCode), [
+    'reservations RT-1 undefined RATCHAYOTHIN',
+    'reservations MN-1 undefined GARDEN',
+    'events undefined MN-1 GARDEN'
+  ]);
+  ctx.__b = { branchCode: 'RATCHAYOTHIN', externalId: 'RT-1', displayName: 'A', items: [{ name: 'x', quantity: 1 }] };
+  assert.equal(j(ctx, 'emitBookingAfterSheetWrite(__b)').reason, 'ticket_not_needed');
 });
 
 test('a failed row is counted and does not stop the run', () => {

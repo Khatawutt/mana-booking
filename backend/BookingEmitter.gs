@@ -11,6 +11,9 @@
  *   HUB_INTEGRATION_KEY_GARDEN       key = CRM env INTEGRATION_API_KEY_GARDEN
  *   (optional) HUB_EVENTS_URL / HUB_RESERVATIONS_URL   full URLs, override HUB_BASE_URL
  *   (optional) HUB_INTEGRATION_KEY   fallback key when a per-branch key is not set
+ *   (optional) HUB_TICKET_BRANCHES   branches whose pre-orders also go to /api/v1/events (default GARDEN).
+ *                                    Ratchayothin is left out because webPushToKds_ in WebApp.gs already puts its
+ *                                    bookings on the kitchen screen; adding it would show every pre-order twice.
  *
  * One Apps Script project serves both branches and the CRM only accepts a branch's own key on
  * /api/v1/reservations, so use the two per-branch keys.
@@ -35,6 +38,12 @@ function hubEnabled_() {
 
 function hubKey_(branchCode) {
   return hubProp_('HUB_INTEGRATION_KEY_' + branchCode) || hubProp_('HUB_INTEGRATION_KEY');
+}
+
+/** Does this branch's pre-order go to the CRM kitchen queue? (see HUB_TICKET_BRANCHES above) */
+function hubSendsTickets_(branchCode) {
+  var list = hubProp_('HUB_TICKET_BRANCHES') || 'GARDEN';
+  return list.toUpperCase().split(/[\s,]+/).indexOf(branchCode) > -1;
 }
 
 /** kind: 'events' | 'reservations' */
@@ -228,6 +237,7 @@ function emitBookingAfterSheetWrite(booking, sheetId, rowNumber) {
     note: booking.note,
     items: items.map(function (i) { return { name: i.name, quantity: i.quantity }; })
   });
+  if (!hubSendsTickets_(payload.branchCode)) return { sent: false, reason: 'ticket_not_needed' };
   var cfg = hubPrepare_('events', payload.branchCode);
   if (cfg.skip) return cfg.skip;
   return hubPost_(cfg.url, cfg.key, payload, { conflictIsOk: true });
@@ -267,52 +277,57 @@ function hubParseItems_(text, separator) {
   return out;
 }
 
-/**
- * Master Database row -> booking summary, or null if the row is not a live web booking.
- * Column layout follows webBuildRow_ in WebApp.gs.
- */
-function hubRowToBooking_(branchKey, row) {
-  var isRatch = branchKey === 'ratch';
-  var recorder = hubCellText_(row[isRatch ? 18 : 17]);
-  if (recorder !== (typeof WEB_RECORDER !== 'undefined' ? WEB_RECORDER : 'Web')) return null;
-  var status = hubCellText_(row[isRatch ? 15 : 14]);
-  var cancelWord = typeof WEB_CANCEL_WORD !== 'undefined' ? WEB_CANCEL_WORD : '';
-  if (cancelWord && status.indexOf(cancelWord) > -1) return null;
+/** Which branch a sheet row belongs to ('' when the branch cell is empty or unknown). */
+function hubBranchOfCell_(v) {
+  var t = hubCellText_(v).toLowerCase();
+  if (/ratch|\u0e23\u0e31\u0e0a/.test(t)) return 'ratch';
+  if (/garden|\u0e01\u0e32\u0e23\u0e4c\u0e40\u0e14/.test(t)) return 'garden';
+  return '';
+}
 
-  var code = hubCellText_(row[2]);
-  var iso = hubIsoFromCell_(row[6]);
-  var slotRaw = hubCellText_(row[7]);
-  var slot = (typeof webNormSlot_ === 'function' ? webNormSlot_(slotRaw) : '') || slotRaw;
+/**
+ * Master Database row -> booking summary, or null if the row is not a live web booking of this branch.
+ * layout comes from webOpenMaster_() in WebApp.gs, so columns are found by header text, not by position.
+ */
+function hubRowToBooking_(branchKey, row, layout) {
+  var c = layout.col;
+  var cell = function (field) { return c[field] === undefined ? '' : row[c[field]]; };
+  // both branches can share one tab: a row must name this branch when the tab has a branch column
+  if (c.branch !== undefined && hubBranchOfCell_(cell('branch')) !== branchKey) return null;
+  if (hubCellText_(cell('recorder')) !== WEB_RECORDER) return null;
+  var status = hubCellText_(cell('status'));
+  if (status.indexOf(WEB_CANCEL_WORD) > -1) return null;
+
+  var code = hubCellText_(cell('code'));
+  var iso = hubIsoFromCell_(cell('date'));
+  var slotRaw = hubCellText_(cell('slot'));
+  var slot = webNormSlot_(slotRaw) || slotRaw;
   var start = hubSlotStart_(slot);
-  var phone = hubCellText_(row[4]).replace(/[^\d+]/g, '');
+  var phone = hubCellText_(cell('phone')).replace(/[^\d+]/g, '');
   if (!code || !iso || !start || phone.length < 8) return null;
 
-  var depositText = hubCellText_(row[isRatch ? 12 : 11]);
-  var amount = Number(row[isRatch ? 13 : 12]) || 0;
-  var depositStatus = 'none';
-  if (typeof WEB_DEPOSIT_NONE !== 'undefined' && depositText === WEB_DEPOSIT_NONE) depositStatus = 'none';
-  else if (amount > 0) depositStatus = 'pending_verify';
-
+  var amount = Number(cell('depositAmount')) || 0;
   var items;
-  if (isRatch) {
-    items = hubParseItems_(row[20], '\n');
+  if (c.menu !== undefined) {
+    items = hubParseItems_(hubCellText_(cell('menu')), '\n');
   } else {
-    // Garden keeps the order in the note column: '<label> <total> <unit>: a x 1 ; b x 2 | <transfer ref>'
-    var note = hubCellText_(row[16]).split(' | ')[0];
+    // the old 18-column Garden sheet keeps the order in the note: '<label> <total> <unit>: a x 1 ; b x 2 | <transfer ref>'
+    var note = hubCellText_(cell('note')).split(' | ')[0];
     items = hubParseItems_(note.substring(note.indexOf(':') + 1), ' ; ');
   }
 
-  var ts = row[0];
+  var ts = cell('timestamp');
   return {
     code: code,
-    name: hubCellText_(row[3]),
+    name: hubCellText_(cell('name')),
     phone: phone,
-    guests: Number(row[8]) || 1,
+    guests: Number(cell('guests')) || 1,
     iso: iso,
     slot: slot,
-    zoneLabel: isRatch ? hubCellText_(row[10]) : hubCellText_(row[9]),
-    special: hubCellText_(row[isRatch ? 11 : 10]),
-    depositStatus: depositStatus,
+    zoneLabel: hubCellText_(cell('zone')),
+    special: hubCellText_(cell('special')),
+    status: status.indexOf(WEB_STATUS_CONFIRMED) > -1 ? 'confirmed' : 'pending',
+    depositStatus: amount > 0 && hubCellText_(cell('depositStatus')) !== WEB_DEPOSIT_NONE ? 'pending_verify' : 'none',
     amount: amount,
     items: items,
     requestedAtMs: (Object.prototype.toString.call(ts) === '[object Date]') ? ts.getTime() : NaN
@@ -330,14 +345,14 @@ function hubBackfillBranch_(branchKey, dryRun) {
   }
   var cfg = webCfg_(branchKey);
   var master = webOpenMaster_(cfg);
-  var rows = webReadRows_(cfg, master.sheet);
+  var rows = webReadRows_(cfg, master.sheet, master.layout);
   var now = new Date();
   var today = Utilities.formatDate(now, HUB_TZ, 'yyyy-MM-dd');
   var nowMs = now.getTime();
 
   for (var i = 0; i < rows.length; i++) {
     if (new Date().getTime() - started > HUB_MAX_RUN_MS) { result.stoppedEarly = true; break; }
-    var b = hubRowToBooking_(branchKey, rows[i]);
+    var b = hubRowToBooking_(branchKey, rows[i], master.layout);
     if (!b || b.iso < today) { result.skipped++; continue; }
     result.rows++;
 
@@ -352,7 +367,7 @@ function hubBackfillBranch_(branchKey, dryRun) {
       seatingZone: b.zoneLabel,
       depositStatus: b.depositStatus,
       depositAmountBaht: b.amount,
-      status: 'pending',
+      status: b.status,
       note: b.special
     };
     try {
@@ -365,7 +380,7 @@ function hubBackfillBranch_(branchKey, dryRun) {
       continue;
     }
 
-    if (b.items.length === 0) continue;
+    if (b.items.length === 0 || !hubSendsTickets_(branchCode)) continue;
     // do not create a kitchen ticket for a slot that has already ended
     var end = hubSlotEnd_(b.slot);
     if (end && b.iso === today && Date.parse(hubIsoAt_(b.iso, end)) < nowMs) continue;
@@ -419,6 +434,7 @@ function crmSetupCheck() {
     var fallback = !!hubProp_('HUB_INTEGRATION_KEY');
     lines.push('key ' + code + ' = ' + (perBranch ? 'set' : (fallback ? 'using HUB_INTEGRATION_KEY fallback (reservations need a per-branch key)' : 'MISSING')));
   });
+  lines.push('kitchen tickets sent for = ' + ['RATCHAYOTHIN', 'GARDEN'].filter(hubSendsTickets_).join(', '));
   // An empty body is rejected by the CRM with HTTP 400 before any auth or write, so this only proves the route is reachable.
   ['events', 'reservations'].forEach(function (kind) {
     var url = hubUrl_(kind);
