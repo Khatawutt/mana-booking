@@ -9,10 +9,12 @@
  *                                                 writes Master Database, sends LINE
  *
  * Needs: WebMenuData.gs (menus), WebQr.gs (QR), Index.html.
- * Soft dependencies (used only if present): SHEET_ID + loadUsage_() (SlotBlocking.gs),
- * updateAvailableSlots(), updateSlotsRatch().
+ * Both branches write to ONE tab: 'Master Database' of "Mana Group Booking System" (RT_SHEET_ID);
+ * the branch column says whose row it is. Run webMigrateGardenUpcoming() once after pasting to copy
+ * upcoming Garden bookings from the old Garden sheet (SHEET_ID in SlotBlocking.gs, or GARDEN_SHEET_ID).
+ * Soft dependencies (used only if present): updateAvailableSlots(), updateSlotsRatch().
  * Script properties: LINE_CHANNEL_ACCESS_TOKEN / CHANNEL_ACCESS_TOKEN, TARGET_GROUP_ID,
- * TARGET_USER_ID, RT_SHEET_ID, RT_TARGET_GROUP_ID (optional GARDEN_SHEET_ID if SHEET_ID is missing).
+ * TARGET_USER_ID, RT_SHEET_ID, RT_TARGET_GROUP_ID (GARDEN_SHEET_ID: migration only).
  * Every top-level name starts with web / WEB_ to avoid clashing with the other files.
  */
 
@@ -371,11 +373,7 @@ function webUsageFromRows_(cfg, rows, layout) {
   rows.forEach(function (r) {
     var status = String(c.status !== undefined && r[c.status] !== undefined && r[c.status] !== null ? r[c.status] : '');
     if (status.indexOf(WEB_CANCEL_WORD) > -1) return;
-    if (c.branch !== undefined) {
-      var bText = String(r[c.branch] || '').toLowerCase();
-      if (cfg.key === 'ratch' && bText && /(garden|การ์เด้น)/.test(bText) && !/(ratch|รัชโยธิน)/.test(bText)) return;
-      if (cfg.key === 'garden' && bText && /(ratch|รัชโยธิน)/.test(bText) && !/(garden|การ์เด้น)/.test(bText)) return;
-    }
+    if (c.branch !== undefined && !webIsBranchRow_(cfg, r[c.branch])) return;
     var d = webNormDate_(c.date !== undefined ? r[c.date] : ''), s = webNormSlot_(c.slot !== undefined ? r[c.slot] : '');
     if (!d || !s) return;
     var zk, units, guests;
@@ -407,11 +405,17 @@ function webZoneByKey_(cfg, key) {
   return cfg.zones[0];
 }
 
+// one booking spreadsheet for both branches
 function webSheetId_(cfg) {
-  var props = PropertiesService.getScriptProperties();
-  if (cfg.key === 'ratch') return props.getProperty('RT_SHEET_ID') || WEB_DEFAULT_RT_SHEET_ID;
-  if (typeof SHEET_ID !== 'undefined' && SHEET_ID) return SHEET_ID;
-  return props.getProperty('GARDEN_SHEET_ID') || '';
+  return PropertiesService.getScriptProperties().getProperty('RT_SHEET_ID') || WEB_DEFAULT_RT_SHEET_ID;
+}
+
+// Does this branch cell belong to cfg? An empty cell counts for Ratchayothin only (its rows existed before the column).
+function webIsBranchRow_(cfg, cell) {
+  var t = String(cell === null || cell === undefined ? '' : cell).toLowerCase();
+  var garden = /(garden|\u0e01\u0e32\u0e23\u0e4c\u0e40\u0e14)/.test(t);
+  var ratch = /(ratch|\u0e23\u0e31\u0e0a)/.test(t);
+  return cfg.key === 'garden' ? garden && !ratch : ratch || !garden;
 }
 
 function webOpenMaster_(cfg) {
@@ -421,6 +425,8 @@ function webOpenMaster_(cfg) {
   var sh = ss.getSheetByName(WEB_MASTER);
   if (!sh) throw new Error('Master Database tab not found for ' + cfg.key);
   var layout = webMasterLayout_(cfg, sh);
+  // never write Garden rows into a tab that cannot tell the branches apart
+  if (cfg.key === 'garden' && layout.col.branch === undefined) throw new Error('Master Database has no branch column');
   return { ss: ss, sheet: sh, id: id, layout: layout };
 }
 
@@ -430,14 +436,8 @@ function webReadRows_(cfg, sheet, layout) {
   return last >= 2 ? sheet.getRange(2, 1, last - 1, width).getValues() : [];
 }
 
-// Garden prefers the existing loadUsage_() (same numbers as the Google Form); Ratchayothin reads the Master Database
+// both branches count seats from their own rows in the shared Master Database
 function webLoadUsage_(cfg, rows, layout) {
-  if (cfg.key === 'garden' && typeof loadUsage_ === 'function') {
-    var used = loadUsage_();
-    var usage = {};
-    Object.keys(used).forEach(function (k) { usage[k] = { units: used[k], guests: 0 }; });
-    return usage;
-  }
   return webUsageFromRows_(cfg, rows, layout);
 }
 
@@ -629,11 +629,11 @@ function webBuildRow_(cfg, v, now, code, slipUrl, sheet, targetRow, layout) {
         : fit(c.branch, cfg.name, ['การ์เด้น', 'garden']);
     }
     if (c.channel !== undefined) row[c.channel] = fit(c.channel, WEB_CHANNEL, ['เว็บ', 'web', 'online', 'ออนไลน์']);
-    if (c.date !== undefined) row[c.date] = cfg.key === 'garden' ? v.iso : v.dmy;
+    if (c.date !== undefined) row[c.date] = v.dmy;
     if (c.slot !== undefined) row[c.slot] = fit(c.slot, v.slot, [v.slot]);
     if (c.zone !== undefined) {
       var zPref = cfg.key === 'garden' ? v.zone.label : (v.zone.short || v.zone.label);
-      row[c.zone] = fit(c.zone, zPref, [v.zone.short || '', v.zone.label, 'ห้องแอร์', 'แอร์', 'indoor']);
+      row[c.zone] = fit(c.zone, zPref, cfg.key === 'garden' ? [v.zone.label] : [v.zone.short || '', v.zone.label, 'ห้องแอร์', 'แอร์', 'indoor']);
     }
     if (c.name !== undefined) row[c.name] = webCell_(v.name);
     if (c.phone !== undefined) row[c.phone] = v.phone;
@@ -716,6 +716,7 @@ function webFindDuplicate_(cfg, rows, v, nowMs, layout) {
   var pk = v.phone.slice(-9);
   for (var i = rows.length - 1; i >= 0; i--) {
     var r = rows[i];
+    if (c.branch !== undefined && !webIsBranchRow_(cfg, r[c.branch])) continue;
     if (webNormDate_(r[c.date]) !== v.dmy) continue;
     if (webNormSlot_(r[c.slot]) !== v.slot) continue;
     if (String(r[c.phone] || '').replace(/\D/g, '').slice(-9) !== pk) continue;
@@ -1276,4 +1277,84 @@ function webCheckSetup() {
   ['LINE_CHANNEL_ACCESS_TOKEN', 'TARGET_GROUP_ID', 'TARGET_USER_ID', 'RT_SHEET_ID', 'RT_TARGET_GROUP_ID'].forEach(function (k) {
     Logger.log('property ' + k + ': ' + (props.getProperty(k) ? 'set' : 'MISSING'));
   });
+}
+
+// Run ONCE from the editor after pasting: copies upcoming (today or later, not cancelled) Garden bookings from the
+// old Garden sheet into the shared Master Database. Safe to run again: a booking already there (same code, or same
+// date + slot + phone + name) is skipped. The old sheet is only read.
+function webMigrateGardenUpcoming() {
+  var cfg = webCfg_('garden');
+  var oldId = (typeof SHEET_ID !== 'undefined' && SHEET_ID) ? SHEET_ID : (PropertiesService.getScriptProperties().getProperty('GARDEN_SHEET_ID') || '');
+  if (!oldId) throw new Error('Old Garden sheet id not found (SHEET_ID or GARDEN_SHEET_ID)');
+  if (oldId === webSheetId_(cfg)) throw new Error('The old Garden sheet is already the shared booking spreadsheet: nothing to copy');
+  var oldSh = SpreadsheetApp.openById(oldId).getSheetByName(WEB_MASTER);
+  if (!oldSh) throw new Error('Old Garden sheet has no Master Database tab');
+  var oldLayout = webMasterLayout_(cfg, oldSh);
+  var o = oldLayout.col;
+  var today = Utilities.formatDate(new Date(), WEB_TZ, 'yyyy-MM-dd');
+  var copied = 0;
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var m = webOpenMaster_(cfg);
+    var c = m.layout.col;
+    var rows = webReadRows_(cfg, m.sheet, m.layout);
+    var keyOf = function (r, col) {
+      return [webNormDate_(r[col.date]), webNormSlot_(r[col.slot]), String(r[col.phone] || '').replace(/\D/g, '').slice(-9),
+        String(r[col.name] || '').replace(/^'/, '').trim()].join('|');
+    };
+    var have = {};
+    rows.forEach(function (r) {
+      if (!webIsBranchRow_(cfg, r[c.branch])) return;
+      if (r[c.code]) have['code:' + String(r[c.code]).trim()] = true;
+      have[keyOf(r, c)] = true;
+    });
+
+    webReadRows_(cfg, oldSh, oldLayout).forEach(function (r) {
+      var get = function (f) { return o[f] === undefined || r[o[f]] === null || r[o[f]] === undefined ? '' : r[o[f]]; };
+      var dmy = webNormDate_(get('date')), slot = webNormSlot_(get('slot'));
+      if (!dmy || !slot || String(get('status')).indexOf(WEB_CANCEL_WORD) > -1) return;
+      var p = dmy.split('/');
+      if (p[2] + '-' + webPad2_(p[1]) + '-' + webPad2_(p[0]) < today) return;
+      var code = String(get('code')).trim(), key = keyOf(r, o);
+      if ((code && have['code:' + code]) || have[key]) return;
+      have[key] = true;
+      if (code) have['code:' + code] = true;
+
+      var target = webNextAppendRow_(m.sheet, rows, m.layout);
+      var fit = function (f, val, hints) { return webFitValidation_(m.sheet, target, c[f], val, hints); };
+      // web pre-orders keep the dishes in the note: '<label> <total> <unit>: a x 1 ; b x 2 | <transfer ref>'
+      var order = String(get('note')).match(/^\u0e22\u0e2d\u0e14\u0e2d\u0e32\u0e2b\u0e32\u0e23 ([\d.]+)[^:]*: ([^|]*)/);
+      var zone = webZoneByKey_(cfg, webGardenZoneKey_(get('zone')));
+      var rec = {
+        timestamp: get('timestamp'), code: code, branch: fit('branch', cfg.name, ['garden']),
+        channel: fit('channel', get('channel'), []), date: dmy, slot: fit('slot', slot, []), zone: fit('zone', zone.label, []),
+        name: webCell_(get('name')), phone: String(get('phone')), line: webCell_(get('line')), guests: get('guests'),
+        tables: zone.unit === 'tables' ? webTablesFor_(webSeats_(get('guests'))) : '', special: webCell_(get('special')),
+        preorderFlag: order ? fit('preorderFlag', '\u0e2a\u0e31\u0e48\u0e07', []) : fit('preorderFlag', '\u0e44\u0e21\u0e48\u0e2a\u0e31\u0e48\u0e07', []),
+        depositStatus: fit('depositStatus', get('depositStatus'), []), depositAmount: get('depositAmount') || 0,
+        reference: webCell_(get('reference')), status: fit('status', get('status') || WEB_STATUS_PENDING, [WEB_STATUS_PENDING]),
+        tableNo: get('tableNo') === '-' ? '' : get('tableNo'), kdsNote: webCell_(get('note')),
+        recorder: fit('recorder', get('recorder'), []), foodTotal: order ? Number(order[1]) : 0,
+        menu: order ? webCell_(order[2].split(' ; ').join('\n').trim()) : ''
+      };
+      var row = [];
+      for (var i = 0; i < m.layout.width; i++) row.push('');
+      Object.keys(rec).forEach(function (f) { if (c[f] !== undefined) row[c[f]] = rec[f]; });
+      ['code', 'phone', 'date', 'slot', 'reference'].forEach(function (f) {
+        if (c[f] !== undefined) m.sheet.getRange(target, c[f] + 1, 1, 1).setNumberFormat('@');
+      });
+      m.sheet.getRange(target, 1, 1, row.length).setValues([row]);
+      while (rows.length < target - 1) rows.push([]);
+      rows[target - 2] = row;
+      copied++;
+    });
+    SpreadsheetApp.flush();
+  } finally {
+    lock.releaseLock();
+  }
+  if (copied) webBumpAvailVersion_();
+  Logger.log('webMigrateGardenUpcoming: copied ' + copied + ' upcoming Garden booking(s)');
+  return copied;
 }
