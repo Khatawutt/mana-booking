@@ -34,15 +34,13 @@ tools/build_backend_menu.py      data/*.json -> backend/WebMenuData.gs
 tools/build_pages.py             index.html -> ratch/index.html (รันทุกครั้งที่แก้ index.html)
 ```
 
-## ชีตเก็บการจอง (ชีตเดียว 2 สาขา)
+## ชีตเก็บการจอง (แท็บเดียว 2 สาขา)
 
-ตั้ง Script Property `BOOKING_SHEET_ID` = ทั้งสองสาขาบันทึกลงแท็บ `Master Database` เดียวกัน แยกด้วยคอลัมน์ **สาขา**
-ไม่ตั้ง = แต่ละสาขาใช้ชีตของตัวเอง (`RT_SHEET_ID` / ชีตเดิมของ Garden)
+ทั้งสองสาขาบันทึกลงแท็บ `Master Database` ของไฟล์ Mana Group Booking System (`RT_SHEET_ID`) แยกกันด้วยคอลัมน์ **สาขา**
 
-* โค้ดหาคอลัมน์จาก **ชื่อหัวตาราง** ย้ายลำดับได้ แต่ห้ามเปลี่ยนชื่อหัว
-* ที่นั่งของ Garden นับเฉพาะแถวที่ช่องสาขาเป็น Garden ส่วนแถวที่ไม่ใส่สาขานับเป็นของ Ratchayothin
-* ย้ายการจอง Garden ที่ยังไม่ถึงวันจากชีตเดิม: `webMigrateGardenUpcomingPreview()` แล้ว `webMigrateGardenUpcoming()` (รันซ้ำได้)
-* ขั้นตอนเปิดใช้: [docs/booking-go-live.md](docs/booking-go-live.md) · ทดสอบ: `node --test tools/test_shared_sheet.js`
+* โค้ดหาคอลัมน์จากชื่อหัวตาราง ห้ามเปลี่ยนชื่อหัว และที่นั่งของ Garden นับเฉพาะแถวที่คอลัมน์สาขาเป็น Mana Garden
+* หลังวาง `WebApp.gs` ให้รัน `webMigrateGardenUpcoming()` หนึ่งครั้ง เพื่อย้ายการจอง Garden ที่ยังไม่ถึงวันจากชีตเดิม (รันซ้ำได้ ชีตเดิมไม่ถูกแก้)
+* Google Form เดิมของ Garden เขียนลงชีตเก่า ซึ่งไม่ถูกนับที่นั่งแล้ว ให้ปิดฟอร์ม
 
 ## ความปลอดภัย
 
@@ -61,7 +59,7 @@ tools/build_pages.py             index.html -> ratch/index.html (รันทุ
 * อ่านชีตตามชื่อหัวตาราง (แท็บรวม 25 คอลัมน์) และส่งเฉพาะแถวที่คอลัมน์ "สาขา" ตรงกับสาขานั้น
 * ใช้คีย์แยกสาขา `HUB_INTEGRATION_KEY_RATCHAYOTHIN` / `HUB_INTEGRATION_KEY_GARDEN` (ค่าจริงเก็บใน Script Properties เท่านั้น ห้ามใส่ใน repo)
 * `crmBackfillPreview()` ดูว่าจะส่งอะไร → `crmBackfillRatchayothin()` / `crmBackfillGarden()` ส่งการจองที่มีอยู่แล้วเข้า CRM (ส่งซ้ำได้ ไม่เกิดรายการซ้ำ)
-* ทดสอบโค้ดฝั่งส่ง: `node --test tools/test_emitter.js`
+* ทดสอบโค้ดฝั่งส่ง: `node --test tools/test_emitter.js tools/test_shared_sheet.js`
 
 ## วิธีแก้เมนู / ราคา
 
