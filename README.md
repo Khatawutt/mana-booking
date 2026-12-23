@@ -34,6 +34,16 @@ tools/build_backend_menu.py      data/*.json -> backend/WebMenuData.gs
 tools/build_pages.py             index.html -> ratch/index.html (รันทุกครั้งที่แก้ index.html)
 ```
 
+## ชีตเก็บการจอง (ชีตเดียว 2 สาขา)
+
+ตั้ง Script Property `BOOKING_SHEET_ID` = ทั้งสองสาขาบันทึกลงแท็บ `Master Database` เดียวกัน แยกด้วยคอลัมน์ **สาขา**
+ไม่ตั้ง = แต่ละสาขาใช้ชีตของตัวเอง (`RT_SHEET_ID` / ชีตเดิมของ Garden)
+
+* โค้ดหาคอลัมน์จาก **ชื่อหัวตาราง** ย้ายลำดับได้ แต่ห้ามเปลี่ยนชื่อหัว
+* ที่นั่งของ Garden นับเฉพาะแถวที่ช่องสาขาเป็น Garden ส่วนแถวที่ไม่ใส่สาขานับเป็นของ Ratchayothin
+* ย้ายการจอง Garden ที่ยังไม่ถึงวันจากชีตเดิม: `webMigrateGardenUpcomingPreview()` แล้ว `webMigrateGardenUpcoming()` (รันซ้ำได้)
+* ขั้นตอนเปิดใช้: [docs/booking-go-live.md](docs/booking-go-live.md) · ทดสอบ: `node --test tools/test_shared_sheet.js`
+
 ## ความปลอดภัย
 
 * รีโปนี้เป็น **public** (GitHub Pages แพ็กเกจฟรีต้องเป็น public) ห้ามใส่ token / รหัสลับ
