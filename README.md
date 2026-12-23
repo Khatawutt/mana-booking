@@ -34,6 +34,14 @@ tools/build_backend_menu.py      data/*.json -> backend/WebMenuData.gs
 tools/build_pages.py             index.html -> ratch/index.html (รันทุกครั้งที่แก้ index.html)
 ```
 
+## ชีตเก็บการจอง (แท็บเดียว 2 สาขา)
+
+ทั้งสองสาขาบันทึกลงแท็บ `Master Database` ของไฟล์ Mana Group Booking System (`RT_SHEET_ID`) แยกกันด้วยคอลัมน์ **สาขา**
+
+* โค้ดหาคอลัมน์จากชื่อหัวตาราง ห้ามเปลี่ยนชื่อหัว และที่นั่งของ Garden นับเฉพาะแถวที่คอลัมน์สาขาเป็น Mana Garden
+* หลังวาง `WebApp.gs` ให้รัน `webMigrateGardenUpcoming()` หนึ่งครั้ง เพื่อย้ายการจอง Garden ที่ยังไม่ถึงวันจากชีตเดิม (รันซ้ำได้ ชีตเดิมไม่ถูกแก้)
+* Google Form เดิมของ Garden เขียนลงชีตเก่า ซึ่งไม่ถูกนับที่นั่งแล้ว ให้ปิดฟอร์ม
+
 ## ความปลอดภัย
 
 * รีโปนี้เป็น **public** (GitHub Pages แพ็กเกจฟรีต้องเป็น public) ห้ามใส่ token / รหัสลับ
@@ -41,6 +49,17 @@ tools/build_pages.py             index.html -> ratch/index.html (รันทุ
 * เซิร์ฟเวอร์ไม่เชื่อราคา/ยอดรวมจากหน้าเว็บ: รับแค่รหัสเมนูกับจำนวน แล้วคำนวณยอดอาหารและขั้นต่ำใหม่เองจาก `WebMenuData.gs`
 * ตรวจความจุซ้ำภายใน `LockService` (กันจองชนกัน), กันสูตรชีต (`= + - @`), ช่อง honeypot,
   กันกดซ้ำ 5 นาที, และ rate-limit ด้วย CacheService (ต่อเบอร์โทร 5 ครั้ง/10 นาที, รวมทุกคน 20 การจอง/นาที)
+
+## ส่งการจองเข้า CRM (mana-smart-crm)
+
+`backend/BookingEmitter.gs` ส่งการจองเข้า CRM 2 ทาง: `/api/v1/reservations` (ทุกการจอง → หน้า Reservations) และ `/api/v1/events` (เฉพาะที่สั่งอาหารล่วงหน้า → หน้าจอครัว /kds)
+**ปิดอยู่เป็นค่าเริ่มต้น** จนกว่าจะตั้ง Script Property `HUB_EMITTER_ENABLED = true` — ตั้งค่าและขั้นตอนเปิดใช้อยู่ในหัวไฟล์ `BookingEmitter.gs`
+
+* Pre-order ของ Ratchayothin เข้าหน้าจอครัวผ่าน `webPushToKds_` อยู่แล้ว ค่าเริ่มต้นจึงส่ง `/api/v1/events` เฉพาะ Garden (`HUB_TICKET_BRANCHES`) เพื่อไม่ให้ครัวเห็นออเดอร์ซ้ำ
+* อ่านชีตตามชื่อหัวตาราง (แท็บรวม 25 คอลัมน์) และส่งเฉพาะแถวที่คอลัมน์ "สาขา" ตรงกับสาขานั้น
+* ใช้คีย์แยกสาขา `HUB_INTEGRATION_KEY_RATCHAYOTHIN` / `HUB_INTEGRATION_KEY_GARDEN` (ค่าจริงเก็บใน Script Properties เท่านั้น ห้ามใส่ใน repo)
+* `crmBackfillPreview()` ดูว่าจะส่งอะไร → `crmBackfillRatchayothin()` / `crmBackfillGarden()` ส่งการจองที่มีอยู่แล้วเข้า CRM (ส่งซ้ำได้ ไม่เกิดรายการซ้ำ)
+* ทดสอบโค้ดฝั่งส่ง: `node --test tools/test_emitter.js tools/test_shared_sheet.js`
 
 ## วิธีแก้เมนู / ราคา
 
