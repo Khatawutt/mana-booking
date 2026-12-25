@@ -41,6 +41,7 @@ tools/build_pages.py             index.html -> ratch/index.html (รันทุ
 * โค้ดหาคอลัมน์จากชื่อหัวตาราง ห้ามเปลี่ยนชื่อหัว และที่นั่งของ Garden นับเฉพาะแถวที่คอลัมน์สาขาเป็น Mana Garden
 * หลังวาง `WebApp.gs` ให้รัน `webMigrateGardenUpcoming()` หนึ่งครั้ง เพื่อย้ายการจอง Garden ที่ยังไม่ถึงวันจากชีตเดิม (รันซ้ำได้ ชีตเดิมไม่ถูกแก้)
 * Google Form เดิมของ Garden เขียนลงชีตเก่า ซึ่งไม่ถูกนับที่นั่งแล้ว ให้ปิดฟอร์ม
+* ขั้นตอนเปิดใช้จริงทั้งหมด: [docs/booking-go-live.md](docs/booking-go-live.md)
 
 ## ความปลอดภัย
 

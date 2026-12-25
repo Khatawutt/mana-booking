@@ -623,17 +623,19 @@ function webBuildRow_(cfg, v, now, code, slipUrl, sheet, targetRow, layout) {
     if (c.timestamp !== undefined) row[c.timestamp] = now;
     if (c.code !== undefined) row[c.code] = code;
     if (c.queueNo !== undefined) row[c.queueNo] = '';
+    // Garden's branch, slot and zone are written as they are: fit() falls back to the first dropdown choice, which could
+    // file a Garden booking under Ratchayothin or at the wrong time or zone without anyone noticing
     if (c.branch !== undefined) {
       row[c.branch] = cfg.key === 'ratch'
         ? fit(c.branch, cfg.name, ['รัชโยธิน', 'ratchayothin', 'ratch'])
-        : fit(c.branch, cfg.name, ['การ์เด้น', 'garden']);
+        : cfg.name;
     }
     if (c.channel !== undefined) row[c.channel] = fit(c.channel, WEB_CHANNEL, ['เว็บ', 'web', 'online', 'ออนไลน์']);
     if (c.date !== undefined) row[c.date] = v.dmy;
-    if (c.slot !== undefined) row[c.slot] = fit(c.slot, v.slot, [v.slot]);
+    if (c.slot !== undefined) row[c.slot] = cfg.key === 'garden' ? v.slot : fit(c.slot, v.slot, [v.slot]);
     if (c.zone !== undefined) {
       var zPref = cfg.key === 'garden' ? v.zone.label : (v.zone.short || v.zone.label);
-      row[c.zone] = fit(c.zone, zPref, cfg.key === 'garden' ? [v.zone.label] : [v.zone.short || '', v.zone.label, 'ห้องแอร์', 'แอร์', 'indoor']);
+      row[c.zone] = cfg.key === 'garden' ? zPref : fit(c.zone, zPref, [v.zone.short || '', v.zone.label, 'ห้องแอร์', 'แอร์', 'indoor']);
     }
     if (c.name !== undefined) row[c.name] = webCell_(v.name);
     if (c.phone !== undefined) row[c.phone] = v.phone;
@@ -1318,7 +1320,11 @@ function webMigrateGardenUpcoming() {
       var p = dmy.split('/');
       if (p[2] + '-' + webPad2_(p[1]) + '-' + webPad2_(p[0]) < today) return;
       var code = String(get('code')).trim(), key = keyOf(r, o);
-      if ((code && have['code:' + code]) || have[key]) return;
+      if (have[key]) return;
+      if (code && have['code:' + code]) {
+        Logger.log('CHECK BY HAND: ' + code + ' ' + dmy + ' ' + slot + ' not copied, the shared tab already has this code with other details');
+        return;
+      }
       have[key] = true;
       if (code) have['code:' + code] = true;
 
@@ -1328,8 +1334,8 @@ function webMigrateGardenUpcoming() {
       var order = String(get('note')).match(/^\u0e22\u0e2d\u0e14\u0e2d\u0e32\u0e2b\u0e32\u0e23 ([\d.]+)[^:]*: ([^|]*)/);
       var zone = webZoneByKey_(cfg, webGardenZoneKey_(get('zone')));
       var rec = {
-        timestamp: get('timestamp'), code: code, branch: fit('branch', cfg.name, ['garden']),
-        channel: fit('channel', get('channel'), []), date: dmy, slot: fit('slot', slot, []), zone: fit('zone', zone.label, []),
+        timestamp: get('timestamp'), code: code, branch: cfg.name,
+        channel: fit('channel', get('channel'), []), date: dmy, slot: slot, zone: zone.label,
         name: webCell_(get('name')), phone: String(get('phone')), line: webCell_(get('line')), guests: get('guests'),
         tables: zone.unit === 'tables' ? webTablesFor_(webSeats_(get('guests'))) : '', special: webCell_(get('special')),
         preorderFlag: order ? fit('preorderFlag', '\u0e2a\u0e31\u0e48\u0e07', []) : fit('preorderFlag', '\u0e44\u0e21\u0e48\u0e2a\u0e31\u0e48\u0e07', []),

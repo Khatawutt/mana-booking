@@ -31,8 +31,9 @@ function load(shared, oldGarden) {
   const books = { shared, old: oldGarden };
   const props = { RT_SHEET_ID: 'shared', GARDEN_SHEET_ID: 'old' };
   const cache = {};
+  const logs = [];
   const ctx = vm.createContext({
-    Logger: { log() {} },
+    Logger: { log: (m) => logs.push(String(m)) },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] || null, setProperty() {} }) },
     CacheService: { getScriptCache: () => ({ get: (k) => cache[k] || null, put: (k, v) => { cache[k] = v; } }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
@@ -40,6 +41,7 @@ function load(shared, oldGarden) {
     SpreadsheetApp: { flush() {}, openById: (id) => ({ getSheetByName: () => books[id] }) }
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'backend', 'WebApp.gs'), 'utf8'), ctx);
+  ctx.logs = logs;
   return ctx;
 }
 
@@ -94,4 +96,29 @@ test('Garden refuses a tab without a branch column instead of mixing the branche
   const ctx = load(shared, sheet([[]]));
   assert.throws(() => run(ctx, "webOpenMaster_(webCfg_('garden'))"), /no branch column/);
   assert.ok(run(ctx, "webOpenMaster_(webCfg_('ratch'))"));
+});
+
+test('Garden branch, slot and zone are never swapped for the first dropdown choice', () => {
+  const shared = sheet([HEADERS]);
+  const plain = shared.getRange;
+  const lists = { [col('สาขา')]: ['Mana Ratchayothin'], [col('รอบเวลา')]: ['11:00 - 13:00'], [col('โซนที่นั่ง')]: ['ห้องแอร์'] };
+  shared.getRange = (r, c, nr, nc) => ({
+    ...plain(r, c, nr, nc),
+    getDataValidation: () => (lists[c - 1] ? { getCriteriaType: () => 'VALUE_IN_LIST', getCriteriaValues: () => [lists[c - 1]], getAllowInvalid: () => false } : null)
+  });
+  const ctx = load(shared, sheet([[]]));
+  ctx.v = { name: 'a', phone: '0812345678', line: '', special: '', iso: bkk(3), dmy: dmy(bkk(3)), slot: '17:00 - 19:00', guests: 4, tables: 1, preorder: false, minSpend: 500, foodTotal: 0, lines: [], amount: 0, reference: '' };
+  ctx.sh = shared;
+  const built = JSON.parse(run(ctx, "(function () { var c = webCfg_('garden'); v.zone = c.zones[0]; return JSON.stringify(webBuildRow_(c, v, new Date(), 'MN-1', '', sh, 2, webMasterLayout_(c, sh))); })()"));
+  assert.equal(built[col('สาขา')], 'Mana Garden');
+  assert.equal(built[col('รอบเวลา')], '17:00 - 19:00');
+  assert.equal(built[col('โซนที่นั่ง')], 'บ้านปิติ Baan Piti');
+});
+
+test('migration reports a different booking that already uses the same code', () => {
+  const old = [new Date(), 'เว็บ Web', 'MN-1', 'ลูกค้าเก่า', '0812345678', '', bkk(2), '17:00 - 19:00', 4, 'Mana Garden Cafe', '', 'ไม่ต้องมัดจำ', 0, '', 'รอยืนยัน', '-', '', 'Web'];
+  const shared = sheet([HEADERS, row({ 'รหัสจอง': 'MN-1', 'สาขา': 'Mana Garden', 'ชื่อ': 'อีกคน' })]);
+  const ctx = load(shared, sheet([new Array(18).fill('H'), old]));
+  assert.equal(run(ctx, 'webMigrateGardenUpcoming()'), 0);
+  assert.ok(ctx.logs.some((l) => l.startsWith('CHECK BY HAND: MN-1 ')));
 });
